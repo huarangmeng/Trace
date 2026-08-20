@@ -58,8 +58,14 @@ OK: swift-bridge Rust<->Swift 打通
 - ✅ **M2 进程分析**（[process/](src/process)）：libproc（`proc_listpids`/`proc_pidinfo`/`proc_pidpath`）建进程树，
   分类识别 Gradle/Kotlin Daemon、Simulator、adb 等，按类别聚合内存，长存活 daemon 判"疑似空闲"。单测 6 项。
 - ✅ M2 已暴露 FFI：`memory_overview() -> MemorySummary`、`process_snapshot()`（按下标读进程 + 类别聚合）。
+- ✅ **M3 风险规则**（[rules/](src/rules)）：数据表驱动的来源注册表（Xcode/Gradle/npm/pnpm/yarn/cargo/cocoapods/homebrew…），
+  每条含 id/展示名/风险分级(safe/review/dangerous)/是否可再生成/解释文案/路径。单测 6 项（不变量：dangerous 必确认、不可再生成绝不 Safe）。
+- ✅ **M3 清理引擎**（[cleaner/](src/cleaner)）：`preview()` 发现本机存在的来源并估算可回收体积；
+  `execute(source_id, confirm)` **路径由 rules 解析、不接受任意路径**（越权保护），dangerous 必须 confirm。单测 5 项（含确认门槛、越权拒绝）。
+  实测预览：本机识别 9 个来源、合计 ~93GB 可回收（Gradle 63G/CocoaPods 25G，Android AVD 正确标 dangerous）。
+- ✅ M3 已暴露 FFI：`clean_preview() -> CleanPreview`（逐候选读 id/name/risk/explanation/bytes）、`clean_execute(source_id, confirm) -> 码`。
 - ✅ SwiftUI 壳 [../ui/TraceApp.swift](../ui/TraceApp.swift)：逐级展开（DisclosureGroup 懒加载）；Xcode 工程 xcodegen 生成、`xcodebuild` 构建通过。
-- ⏭️ 下一步：M3（rules 风险分级 + cleaner 清理引擎，走通端到端删除）；进程树/内存接入 SwiftUI。
+- ⏭️ 下一步：把内存/进程/清理链路接入 SwiftUI（三数字主界面 + 清理卡片）；M4 历史快照。
 
 ## Xcode 工程
 

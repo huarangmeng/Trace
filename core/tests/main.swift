@@ -67,4 +67,21 @@ for g in 0..<min(procs.kind_group_count(), 3) {
     print("  \(procs.kind_group_label(g).toString()): \(procs.kind_group_procs(g)) 个 / \(procs.kind_group_rss(g))B")
 }
 print("OK: process_snapshot FFI 可用")
+
+// M3：清理预览（只读，不删任何文件）。
+let plan = clean_preview()
+print("clean_preview => \(plan.cand_count()) 个可清理来源, 合计可回收 \(plan.total_reclaimable())B")
+for i in 0..<min(plan.cand_count(), 5) {
+    print("  [\(plan.cand_risk(i))] \(plan.cand_name(i).toString()): \(plan.cand_bytes(i))B")
+}
+print("OK: clean_preview FFI 可用")
+
+// M3：执行清理的安全门槛验证（不删真实文件）。
+// 未注册 id 必须被拒绝（返回 1=未知来源），证明不可能删任意路径。
+let guardCode = clean_execute("../../etc/passwd", true)
+guard guardCode == 1 else {
+    print("FAIL: 越权 id 应返回 1(未知来源)，实际 \(guardCode)")
+    exit(1)
+}
+print("OK: clean_execute 越权保护生效（未知来源被拒）")
 exit(0)

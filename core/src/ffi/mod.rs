@@ -389,3 +389,70 @@ fn process_snapshot() -> ProcessSnapshot {
     let kinds = tree.aggregate_by_kind();
     ProcessSnapshot { tree, kinds }
 }
+
+// ---- 清理（rules + cleaner）----
+
+pub struct CleanPreview {
+    plan: CleanPlan,
+}
+
+impl CleanPreview {
+    fn cand_count(&self) -> u32 {
+        self.plan.candidates.len() as u32
+    }
+    fn cand_id(&self, i: u32) -> String {
+        self.plan
+            .candidates
+            .get(i as usize)
+            .map(|c| c.id.to_string())
+            .unwrap_or_default()
+    }
+    fn cand_name(&self, i: u32) -> String {
+        self.plan
+            .candidates
+            .get(i as usize)
+            .map(|c| c.display_name.to_string())
+            .unwrap_or_default()
+    }
+    fn cand_risk(&self, i: u32) -> u32 {
+        self.plan
+            .candidates
+            .get(i as usize)
+            .map(|c| c.risk.code())
+            .unwrap_or(0)
+    }
+    fn cand_explanation(&self, i: u32) -> String {
+        self.plan
+            .candidates
+            .get(i as usize)
+            .map(|c| c.explanation.to_string())
+            .unwrap_or_default()
+    }
+    fn cand_path(&self, i: u32) -> String {
+        self.plan
+            .candidates
+            .get(i as usize)
+            .map(|c| c.path.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    }
+    fn cand_bytes(&self, i: u32) -> u64 {
+        self.plan
+            .candidates
+            .get(i as usize)
+            .map(|c| c.size_bytes)
+            .unwrap_or(0)
+    }
+    fn total_reclaimable(&self) -> u64 {
+        self.plan.total_bytes()
+    }
+}
+
+fn clean_preview() -> CleanPreview {
+    CleanPreview {
+        plan: cleaner::preview(),
+    }
+}
+
+fn clean_execute(source_id: &str, confirm: bool) -> u32 {
+    cleaner::execute(source_id, confirm).code()
+}

@@ -195,18 +195,25 @@ process_snapshot() -> ProcessSnapshot  // opaque，按下标读进程 + 按类�
   .proc_count() / .proc_pid(i) / .proc_ppid(i) / .proc_name(i) / .proc_rss(i)
   .proc_uptime(i) / .proc_kind_code(i) / .proc_kind_label(i) / .proc_is_idle(i, thr)
   .kind_group_count() / .kind_group_label(g) / .kind_group_procs(g) / .kind_group_rss(g)
+
+// M3 清理（rules + cleaner）
+clean_preview() -> CleanPreview   // opaque，本机存在的可清理来源（按体积降序）
+  .cand_count() / .cand_id(i) / .cand_name(i) / .cand_risk(i)  // risk:1安全/2审阅/3危险
+  .cand_explanation(i) / .cand_path(i) / .cand_bytes(i) / .total_reclaimable()
+clean_execute(source_id, confirm) -> u32   // 0删除/1未知/2不存在/3需确认/4错误
 ```
 
 - 磁盘结果以**扁平数组 + 子节点索引**表示：已扫描层级展开即时完成；更深层 UI 对子路径再 `disk_scan`（内存可控）。体积口径 `blocks*512`，已 `(dev,inode)` 去重。
 - 内存/进程走原生 API（Mach `host_statistics64`/`sysctl`、libproc），不解析 vm_stat/ps 文本。
+- **清理安全底线**：`clean_execute` 只接受来源 `id`，**路径由 rules 解析、调用方无法传任意路径**；`dangerous` 必须 `confirm=true`。清理器不绕过 rules。
 - swift-bridge 注意：多个 opaque 类型需**各用独立 `extern "Rust"` 块**，否则 `&self` 归属无法推断。
 
 后续里程碑（示意，非最终签名）：
 
 ```text
 disk_scan 进度/取消（长任务化）：ScanHandle + poll + cancel
-clean_preview(target) -> CleanPlan     // 内含 rules 分级 + 解释
-clean_execute(plan, confirm_token)     // dangerous 需 confirm
+process kill_idle(pid) // 终止空闲 Daemon
+snapshot 采样/增长归因（M4）
 ```
 
 ---
