@@ -1,0 +1,391 @@
+// swift-bridge 桥接层：Rust <-> Swift 的唯一跨语言边界。
+//
+// 约束（见 docs/technical-design.md §5）：
+// - 边界窄而清晰，只传结构化结果，不泄露内部状态/句柄；
+// - 不 panic 跨边界；长任务在 Rust 侧线程运行（scan 内部已多线程）。
+//
+// 注意：swift-bridge-build 会解析本文件，桥接文件内避免使用 `//!` 文档注释。
+
+use crate::disk::{
+    find_duplicates, find_large_files, scan, DuplicateGroup, FlatTree, LargeFile, ScanConfig,
+    ScanStats,
+};
+use crate::cleaner::{self, CleanPlan};
+use crate::health_number;
+use crate::memory::MemoryOverview;
+use crate::process::ProcessTree;
+use std::path::PathBuf;
+
+#[swift_bridge::bridge]
+mod ffi {
+    extern "Rust" {
+        // M0 冒烟：SwiftUI 调用后应拿到 42。
+        fn health_number() -> i64;
+    }
+
+    // 每个 opaque 类型单独一个 extern 块：避免多类型混在一起时 swift-bridge
+    // 无法推断 &self 的归属。
+
+    // 磁盘扫描结果（opaque）：Rust 持有扁平化目录树 + 统计。
+    // Swift 通过节点索引导航（drill-down）：节点 0 是根，
+    // 用 node_child_index 拿到子目录的节点下标，再读该节点信息。
+    //
+    // 更深层「按需扫描」：UI 走到当前树的叶子后，对该子目录路径再调
+    // 一次 disk_scan(childPath, depth) 即可获取更深层级（内存可控）。
+    extern "Rust" {
+        type DiskScanResult;
+
+        fn disk_scan(path: &str, max_depth: u32) -> DiskScanResult;
+
+        // 汇总访问器（等价于根节点）。
+        fn total_bytes(&self) -> u64;
+        fn files(&self) -> u64;
+        fn dirs(&self) -> u64;
+        fn deduped(&self) -> u64;
+        fn errors(&self) -> u64;
+
+        // 按节点索引导航（drill-down）。节点 0 = 扫描根。
+        fn node_count(&self) -> u32;
+        fn node_name(&self, node: u32) -> String;
+        fn node_path(&self, node: u32) -> String;
+        fn node_bytes(&self, node: u32) -> u64;
+        fn node_file_count(&self, node: u32) -> u64;
+        // 某节点的直接子目录：数量 + 第 i 个子目录的节点索引（已按体积降序）。
+        fn node_child_count(&self, node: u32) -> u32;
+        fn node_child_index(&self, node: u32, i: u32) -> u32;
+    }
+
+    // 大文件结果（opaque），已按体积降序、top-N 有界。
+    extern "Rust" {
+        type LargeFilesResult;
+
+        // 扫 path，取最大的 top_n 个 size>=min_size 的文件。
+        fn disk_large_files(path: &str, top_n: u32, min_size: u64) -> LargeFilesResult;
+        fn count(&self) -> u32;
+        fn path(&self, index: u32) -> String;
+        fn bytes(&self, index: u32) -> u64;
+    }
+
+    // 重复文件结果（opaque），已按可回收体积降序。
+    // 每组 >= 2 个内容完全一致的文件（哈希 + 逐字节校验，零误判）。
+    extern "Rust" {
+        type DuplicatesResult;
+
+        // 扫 path，找 size>=min_size 的重复文件组。
+        fn disk_duplicates(path: &str, min_size: u64) -> DuplicatesResult;
+        fn group_count(&self) -> u32;
+        fn group_size(&self, group: u32) -> u64;
+        fn group_reclaimable(&self, group: u32) -> u64;
+        fn group_path_count(&self, group: u32) -> u32;
+        fn group_path(&self, group: u32, i: u32) -> String;
+    }
+
+    // 系统内存概览：扁平的共享结构，直接跨边界传值（字节）。
+    // pressure：0=未知,1=正常,2=警告,3=紧急。
+    #[swift_bridge(swift_repr = "struct")]
+    struct MemorySummary {
+        total: u64,
+        used: u64,
+        free: u64,
+        wired: u64,
+        compressed: u64,
+        app: u64,
+        cached: u64,
+        swap_total: u64,
+        swap_used: u64,
+        pressure: u32,
+    }
+    extern "Rust" {
+        fn memory_overview() -> MemorySummary;
+    }
+
+    // 进程树（opaque）：Rust 持有全部进程 + 索引，Swift 按下标读取 + 聚合。
+    extern "Rust" {
+        type ProcessSnapshot;
+
+        fn process_snapshot() -> ProcessSnapshot;
+        fn proc_count(&self) -> u32;
+        // 按下标读取单个进程（下标 0..proc_count）。
+        fn proc_pid(&self, i: u32) -> i32;
+        fn proc_ppid(&self, i: u32) -> i32;
+        fn proc_name(&self, i: u32) -> String;
+        fn proc_rss(&self, i: u32) -> u64;
+        fn proc_uptime(&self, i: u32) -> u64;
+        fn proc_kind_code(&self, i: u32) -> u32;
+        fn proc_kind_label(&self, i: u32) -> String;
+        fn proc_is_idle(&self, i: u32, idle_threshold_secs: u64) -> bool;
+        // 按类别聚合（内存降序）：类别数 + 逐项读取。
+        fn kind_group_count(&self) -> u32;
+        fn kind_group_label(&self, g: u32) -> String;
+        fn kind_group_procs(&self, g: u32) -> u32;
+        fn kind_group_rss(&self, g: u32) -> u64;
+    }
+
+    // 清理预览（opaque）：本机存在的可清理来源列表（按体积降序）。
+    // risk：1=safe,2=review,3=dangerous。
+    extern "Rust" {
+        type CleanPreview;
+
+        fn clean_preview() -> CleanPreview;
+        fn cand_count(&self) -> u32;
+        fn cand_id(&self, i: u32) -> String;
+        fn cand_name(&self, i: u32) -> String;
+        fn cand_risk(&self, i: u32) -> u32;
+        fn cand_explanation(&self, i: u32) -> String;
+        fn cand_path(&self, i: u32) -> String;
+        fn cand_bytes(&self, i: u32) -> u64;
+        fn total_reclaimable(&self) -> u64;
+    }
+
+    // 执行清理：按来源 id 删除（路径由 rules 解析，不接受任意路径）。
+    // dangerous 来源需 confirm=true。返回结果码：
+    // 0=已删除,1=未知来源,2=不存在,3=需确认,4=IO错误。
+    extern "Rust" {
+        fn clean_execute(source_id: &str, confirm: bool) -> u32;
+    }
+}
+
+// opaque 类型的实体：持有一次扫描的扁平树 + 统计。
+pub struct DiskScanResult {
+    flat: FlatTree,
+    stats: ScanStats,
+}
+
+impl DiskScanResult {
+    fn total_bytes(&self) -> u64 {
+        self.flat.nodes.first().map(|n| n.size_bytes).unwrap_or(0)
+    }
+    fn files(&self) -> u64 {
+        self.stats.files
+    }
+    fn dirs(&self) -> u64 {
+        self.stats.dirs
+    }
+    fn deduped(&self) -> u64 {
+        self.stats.deduped
+    }
+    fn errors(&self) -> u64 {
+        self.stats.errors
+    }
+
+    fn node_count(&self) -> u32 {
+        self.flat.nodes.len() as u32
+    }
+    fn node_name(&self, node: u32) -> String {
+        self.flat
+            .nodes
+            .get(node as usize)
+            .and_then(|n| n.path.file_name())
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    }
+    fn node_path(&self, node: u32) -> String {
+        self.flat
+            .nodes
+            .get(node as usize)
+            .map(|n| n.path.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    }
+    fn node_bytes(&self, node: u32) -> u64 {
+        self.flat
+            .nodes
+            .get(node as usize)
+            .map(|n| n.size_bytes)
+            .unwrap_or(0)
+    }
+    fn node_file_count(&self, node: u32) -> u64 {
+        self.flat
+            .nodes
+            .get(node as usize)
+            .map(|n| n.file_count)
+            .unwrap_or(0)
+    }
+    fn node_child_count(&self, node: u32) -> u32 {
+        self.flat
+            .nodes
+            .get(node as usize)
+            .map(|n| n.children.len() as u32)
+            .unwrap_or(0)
+    }
+    fn node_child_index(&self, node: u32, i: u32) -> u32 {
+        self.flat
+            .nodes
+            .get(node as usize)
+            .and_then(|n| n.children.get(i as usize).copied())
+            .map(|idx| idx as u32)
+            .unwrap_or(0)
+    }
+}
+
+fn disk_scan(path: &str, max_depth: u32) -> DiskScanResult {
+    let mut cfg = ScanConfig::new(PathBuf::from(path));
+    cfg.max_depth = max_depth as usize;
+    let (tree, stats) = scan(cfg);
+    let flat = FlatTree::from_tree(&tree);
+    DiskScanResult { flat, stats }
+}
+
+// ---- 大文件 ----
+
+pub struct LargeFilesResult {
+    files: Vec<LargeFile>,
+}
+
+impl LargeFilesResult {
+    fn count(&self) -> u32 {
+        self.files.len() as u32
+    }
+    fn path(&self, index: u32) -> String {
+        self.files
+            .get(index as usize)
+            .map(|f| f.path.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    }
+    fn bytes(&self, index: u32) -> u64 {
+        self.files.get(index as usize).map(|f| f.size_bytes).unwrap_or(0)
+    }
+}
+
+fn disk_large_files(path: &str, top_n: u32, min_size: u64) -> LargeFilesResult {
+    let cfg = ScanConfig::new(PathBuf::from(path));
+    let files = find_large_files(&cfg, top_n as usize, min_size);
+    LargeFilesResult { files }
+}
+
+// ---- 重复文件 ----
+
+pub struct DuplicatesResult {
+    groups: Vec<DuplicateGroup>,
+}
+
+impl DuplicatesResult {
+    fn group_count(&self) -> u32 {
+        self.groups.len() as u32
+    }
+    fn group_size(&self, group: u32) -> u64 {
+        self.groups.get(group as usize).map(|g| g.size_bytes).unwrap_or(0)
+    }
+    fn group_reclaimable(&self, group: u32) -> u64 {
+        self.groups
+            .get(group as usize)
+            .map(|g| g.reclaimable_bytes())
+            .unwrap_or(0)
+    }
+    fn group_path_count(&self, group: u32) -> u32 {
+        self.groups
+            .get(group as usize)
+            .map(|g| g.paths.len() as u32)
+            .unwrap_or(0)
+    }
+    fn group_path(&self, group: u32, i: u32) -> String {
+        self.groups
+            .get(group as usize)
+            .and_then(|g| g.paths.get(i as usize))
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    }
+}
+
+fn disk_duplicates(path: &str, min_size: u64) -> DuplicatesResult {
+    let cfg = ScanConfig::new(PathBuf::from(path));
+    let groups = find_duplicates(&cfg, min_size);
+    DuplicatesResult { groups }
+}
+
+// ---- 内存 ----
+
+fn memory_overview() -> ffi::MemorySummary {
+    let m = MemoryOverview::capture();
+    ffi::MemorySummary {
+        total: m.total,
+        used: m.used,
+        free: m.free,
+        wired: m.wired,
+        compressed: m.compressed,
+        app: m.app,
+        cached: m.cached,
+        swap_total: m.swap_total,
+        swap_used: m.swap_used,
+        pressure: m.pressure.code(),
+    }
+}
+
+// ---- 进程 ----
+
+pub struct ProcessSnapshot {
+    tree: ProcessTree,
+    // 缓存按类别聚合结果，避免每次访问器重算。
+    kinds: Vec<(crate::process::ProcKind, u32, u64)>,
+}
+
+impl ProcessSnapshot {
+    fn proc_count(&self) -> u32 {
+        self.tree.procs.len() as u32
+    }
+    fn proc_pid(&self, i: u32) -> i32 {
+        self.tree.procs.get(i as usize).map(|p| p.pid).unwrap_or(0)
+    }
+    fn proc_ppid(&self, i: u32) -> i32 {
+        self.tree.procs.get(i as usize).map(|p| p.ppid).unwrap_or(0)
+    }
+    fn proc_name(&self, i: u32) -> String {
+        self.tree
+            .procs
+            .get(i as usize)
+            .map(|p| p.name.clone())
+            .unwrap_or_default()
+    }
+    fn proc_rss(&self, i: u32) -> u64 {
+        self.tree.procs.get(i as usize).map(|p| p.rss).unwrap_or(0)
+    }
+    fn proc_uptime(&self, i: u32) -> u64 {
+        self.tree
+            .procs
+            .get(i as usize)
+            .map(|p| p.uptime_secs)
+            .unwrap_or(0)
+    }
+    fn proc_kind_code(&self, i: u32) -> u32 {
+        self.tree
+            .procs
+            .get(i as usize)
+            .map(|p| p.kind.code())
+            .unwrap_or(0)
+    }
+    fn proc_kind_label(&self, i: u32) -> String {
+        self.tree
+            .procs
+            .get(i as usize)
+            .map(|p| p.kind.label().to_string())
+            .unwrap_or_default()
+    }
+    fn proc_is_idle(&self, i: u32, idle_threshold_secs: u64) -> bool {
+        self.tree
+            .procs
+            .get(i as usize)
+            .map(|p| crate::process::is_probably_idle(p.kind, p.uptime_secs, idle_threshold_secs))
+            .unwrap_or(false)
+    }
+
+    fn kind_group_count(&self) -> u32 {
+        self.kinds.len() as u32
+    }
+    fn kind_group_label(&self, g: u32) -> String {
+        self.kinds
+            .get(g as usize)
+            .map(|(k, _, _)| k.label().to_string())
+            .unwrap_or_default()
+    }
+    fn kind_group_procs(&self, g: u32) -> u32 {
+        self.kinds.get(g as usize).map(|(_, c, _)| *c).unwrap_or(0)
+    }
+    fn kind_group_rss(&self, g: u32) -> u64 {
+        self.kinds.get(g as usize).map(|(_, _, r)| *r).unwrap_or(0)
+    }
+}
+
+fn process_snapshot() -> ProcessSnapshot {
+    let tree = ProcessTree::capture();
+    let kinds = tree.aggregate_by_kind();
+    ProcessSnapshot { tree, kinds }
+}

@@ -1,0 +1,16 @@
+[package]
+name = "trace-core"
+version = "0.1.0"
+edition = "2021"
+description = "Trace 核心：磁盘/内存/进程分析、清理引擎、历史快照（低内存优先）"
+license = "MIT"
+
+# 产物：staticlib 供 Xcode/SwiftUI 链接；rlib 供 examples/测试与后续可选 CLI 复用。
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+swift-bridge = "0.1"
+
+[build-dependencies]
+swift-bridge-build = "0.1"

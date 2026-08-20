@@ -1,0 +1,57 @@
+# XcodeGen 工程定义。生成命令：xcodegen generate（在 ui/ 目录下）。
+#
+# 接入 Rust core 的三件事：
+#   1) 预构建脚本跑 cargo build，产出 libtrace_core.a + generated/ 胶水；
+#   2) 把 generated 的 Swift 胶水作为源码编入；
+#   3) 设置 bridging header（引入 swift-bridge 的 C 头），并链接 staticlib。
+name: Trace
+options:
+  bundleIdPrefix: com.trace
+  deploymentTarget:
+    macOS: "14.0"
+  createIntermediateGroups: true
+
+settings:
+  base:
+    # swift-bridge 生成的 C 头 + 我们手写的合并 bridging header 都在 core/generated。
+    SWIFT_OBJC_BRIDGING_HEADER: ../core/generated/BridgingHeader.h
+    HEADER_SEARCH_PATHS:
+      - $(SRCROOT)/../core/generated
+    # 静态库搜索路径：debug 构建产物目录。
+    LIBRARY_SEARCH_PATHS:
+      - $(SRCROOT)/../core/target/debug
+    OTHER_LDFLAGS:
+      - -ltrace_core
+    SWIFT_VERSION: "6.0"
+
+targets:
+  Trace:
+    type: application
+    platform: macOS
+    sources:
+      # 我们写的 SwiftUI 源码。
+      - path: .
+        includes:
+          - "*.swift"
+      # Rust 侧 swift-bridge 生成的 Swift 胶水（随 cargo build 刷新）。
+      - path: ../core/generated/SwiftBridgeCore.swift
+      - path: ../core/generated/trace-core/trace-core.swift
+    preBuildScripts:
+      - name: Build Rust core (cargo)
+        # 保证 staticlib 与生成胶水始终最新，再由 Xcode 链接。
+        script: |
+          cd "$SRCROOT/../core"
+          cargo build
+        basedOnDependencyAnalysis: false
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.trace.app
+        # 自动生成 Info.plist（避免手写）。
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_CFBundleDisplayName: Trace
+        INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.developer-tools
+        # macOS App 沙盒会限制全盘扫描；M1 阶段先关闭沙盒便于本地验证。
+        ENABLE_APP_SANDBOX: NO
+        # 本地开发先用 ad-hoc 签名，避免依赖开发者账号。
+        CODE_SIGN_IDENTITY: "-"
+        CODE_SIGNING_REQUIRED: NO

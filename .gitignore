@@ -1,0 +1,14 @@
+# Rust 构建产物
+/core/target/
+
+# swift-bridge 生成物（cargo build 时自动重新生成，不入库）
+/core/generated/SwiftBridgeCore.swift
+/core/generated/SwiftBridgeCore.h
+/core/generated/trace-core/
+# 注意：generated/BridgingHeader.h 是手写的，保留入库
+
+# Xcode 工程由 xcodegen 从 project.yml 生成，不入库（保留 project.yml）
+/ui/Trace.xcodeproj/
+
+# macOS
+.DS_Store

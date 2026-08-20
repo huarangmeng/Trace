@@ -1,0 +1,75 @@
+# trace-core
+
+Trace 的 Rust 核心库。业务重活全在这里，Swift 只做 UI（见根目录 [AGENTS.md](../AGENTS.md)、[docs/](../docs)）。
+
+## 目录
+
+```text
+src/
+├── lib.rs            # 库入口 + M0 冒烟函数 health_number()
+├── ffi/              # swift-bridge 桥接层（唯一跨语言边界）
+├── memory/           # 内存分析（M2）
+├── disk/             # 磁盘分析（M1，性能最吃紧）
+├── process/          # 进程分析（M2）
+├── cleaner/          # 清理引擎（M3）
+├── rules/            # 风险规则 safe/review/dangerous（M3，安全底线）
+└── snapshot/         # 历史快照 SQLite（M4）
+build.rs              # swift-bridge 代码生成 → generated/
+generated/            # 生成的 Swift/C 胶水（BridgingHeader.h 手写、其余自动生成）
+```
+
+## 构建
+
+```bash
+cargo build            # 编译 core + 触发 swift-bridge 代码生成到 generated/
+```
+
+产物：`target/debug/libtrace_core.a`（staticlib，供 Xcode/SwiftUI 链接）。
+
+## M0 冒烟（验证 swift-bridge 打通，不依赖 Xcode）
+
+```bash
+bash scripts/smoke.sh  # cargo build → swiftc 链接 staticlib → 运行 → 校验返回 42
+```
+
+预期输出：
+
+```text
+health_number() = 42
+OK: swift-bridge Rust<->Swift 打通
+```
+
+## 现状（M0 完成，M1 进行中）
+
+- ✅ Rust workspace + 目录骨架就位。
+- ✅ swift-bridge 打通：`health_number() -> 42` 端到端验证通过。
+- ✅ **M1 磁盘扫描核心**：streaming scan + bounded channel 背压 + `(dev,inode)` 去重 + 目录级聚合树（[disk/](src/disk)）。
+  - 单测 10 项通过（体积/计数、hardlink 去重、树排序、深度控制、并行正确性、下钻导航、大文件、重复文件×2、index diff）。
+  - **可复用并行遍历** [walk.rs](src/disk/walk.rs)：N worker 并行 `read_dir`+`stat`，scan/large_files/duplicates 共用。
+  - **精确占用**：体积用 `blocks*512`（实际磁盘占用），比逻辑 len 更准（稀疏/压缩/clone）。
+  - **large_files**：有界 top-N 最小堆，内存只与 N 相关。
+  - **duplicates**：size 分组 → 内容哈希 → **逐字节校验**（喂删除零误判）；hardlink 不算重复。
+  - **index**：`path->size` 索引 + diff（增长/缩小/新增/删除），为快照「增长归因」打基础。
+  - 内存验收（扫 ~220GB / 108 万文件）：14 线程 **~15s / 峰值 76MB**，内存与文件数解耦。
+- ✅ 已通过 swift-bridge 暴露：`disk_scan`（+ `node_*` 下钻导航）、`disk_large_files`、`disk_duplicates`。
+  更深层按需扫描 = UI 对子路径再调 `disk_scan(childPath, depth)`。
+- ✅ **M2 内存分析**（[memory/](src/memory)）：Mach `host_statistics64` + `sysctl`（`sys.rs` 隔离 unsafe），
+  维度 total/used/free/wired/compressed/app/cached + swap + 内存压力（对齐活动监视器口径）。走原生 API，不解析 vm_stat 文本。
+- ✅ **M2 进程分析**（[process/](src/process)）：libproc（`proc_listpids`/`proc_pidinfo`/`proc_pidpath`）建进程树，
+  分类识别 Gradle/Kotlin Daemon、Simulator、adb 等，按类别聚合内存，长存活 daemon 判"疑似空闲"。单测 6 项。
+- ✅ M2 已暴露 FFI：`memory_overview() -> MemorySummary`、`process_snapshot()`（按下标读进程 + 类别聚合）。
+- ✅ SwiftUI 壳 [../ui/TraceApp.swift](../ui/TraceApp.swift)：逐级展开（DisclosureGroup 懒加载）；Xcode 工程 xcodegen 生成、`xcodebuild` 构建通过。
+- ⏭️ 下一步：M3（rules 风险分级 + cleaner 清理引擎，走通端到端删除）；进程树/内存接入 SwiftUI。
+
+## Xcode 工程
+
+工程文件不入库，由 [../ui/project.yml](../ui/project.yml) 生成：
+
+```bash
+cd ../ui
+xcodegen generate     # 生成 Trace.xcodeproj
+open Trace.xcodeproj  # 或 xcodebuild -scheme Trace build
+```
+
+构建时会自动 `cargo build`（预构建脚本），链接 `libtrace_core.a` 并编入生成的 Swift 胶水。
+
