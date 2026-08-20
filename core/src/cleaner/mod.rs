@@ -25,6 +25,8 @@ pub struct CleanCandidate {
     pub path: PathBuf,
     /// 当前占用（blocks*512，已去重）。
     pub size_bytes: u64,
+    /// 体积是否来自历史快照缓存（true=缓存值可能略旧，false=刚实扫）。
+    pub from_cache: bool,
 }
 
 /// 一次预览结果：本机实际存在的可清理来源列表（按体积降序）。
@@ -76,15 +78,19 @@ pub fn preview() -> CleanPlan {
     }
 }
 
-/// 预览（指定家目录，便于测试）。
+/// 预览（指定家目录，便于测试）。实扫每个来源，体积精确。
 pub fn preview_in(home: &Path) -> CleanPlan {
-    let mut candidates = Vec::new();
-    for rule in known_sources() {
+    // 先筛出本机存在的来源。
+    let present: Vec<&'static crate::rules::SourceRule> = known_sources()
+        .iter()
+        .filter(|rule| rule.resolve(home).exists())
+        .collect();
+
+    // 逐来源实扫占用。注意：磁盘 I/O 是瓶颈，多来源并发反而互相抢盘，
+    // 故这里**串行**跑，每个来源内部用满并行（scan 默认线程数）。
+    let mut candidates: Vec<CleanCandidate> = Vec::with_capacity(present.len());
+    for rule in present {
         let path = rule.resolve(home);
-        if !path.exists() {
-            continue;
-        }
-        // 估算占用：对该来源目录做一次扫描（只取合计，深度浅即可）。
         let mut cfg = ScanConfig::new(path.clone());
         cfg.max_depth = 0; // 只需合计体积，不建深层树
         let (tree, _) = scan(cfg);
@@ -95,6 +101,65 @@ pub fn preview_in(home: &Path) -> CleanPlan {
             explanation: rule.explanation,
             path,
             size_bytes: tree.size_bytes,
+            from_cache: false,
+        });
+    }
+    candidates.sort_by(|a, b| b.size_bytes.cmp(&a.size_bytes));
+    CleanPlan { candidates }
+}
+
+/// 预览（快照提速版）：体积优先取历史快照缓存，秒出；仅当某来源无缓存时才实扫该项。
+///
+/// `max_age_secs`：缓存有效期，超过则视为过期需实扫。使用默认快照库。
+/// 这解决"大缓存首次预览慢"：日常有定时快照后，预览几乎即时。
+pub fn preview_cached(max_age_secs: i64) -> CleanPlan {
+    match home_dir() {
+        Some(home) => preview_cached_in(&home, max_age_secs),
+        None => CleanPlan::default(),
+    }
+}
+
+/// 预览（快照提速版，指定家目录）。
+pub fn preview_cached_in(home: &Path, max_age_secs: i64) -> CleanPlan {
+    let db = crate::snapshot::default_db_path();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+
+    let present: Vec<&'static crate::rules::SourceRule> = known_sources()
+        .iter()
+        .filter(|rule| rule.resolve(home).exists())
+        .collect();
+
+    let mut candidates: Vec<CleanCandidate> = Vec::with_capacity(present.len());
+    for rule in present {
+        let path = rule.resolve(home);
+
+        // 先查快照缓存；命中且未过期则直接用，避免遍历大缓存。
+        let cached = db
+            .as_deref()
+            .and_then(|d| crate::snapshot::cached_size(d, &path))
+            .filter(|(_, taken_at)| now - *taken_at <= max_age_secs);
+
+        let (size_bytes, from_cache) = match cached {
+            Some((size, _)) => (size, true),
+            None => {
+                let mut cfg = ScanConfig::new(path.clone());
+                cfg.max_depth = 0;
+                let (tree, _) = scan(cfg);
+                (tree.size_bytes, false)
+            }
+        };
+
+        candidates.push(CleanCandidate {
+            id: rule.id,
+            display_name: rule.display_name,
+            risk: rule.risk,
+            explanation: rule.explanation,
+            path,
+            size_bytes,
+            from_cache,
         });
     }
     candidates.sort_by(|a, b| b.size_bytes.cmp(&a.size_bytes));

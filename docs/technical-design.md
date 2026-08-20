@@ -199,13 +199,21 @@ process_snapshot() -> ProcessSnapshot  // opaque，按下标读进程 + 按类�
 // M3 清理（rules + cleaner）
 clean_preview() -> CleanPreview   // opaque，本机存在的可清理来源（按体积降序）
   .cand_count() / .cand_id(i) / .cand_name(i) / .cand_risk(i)  // risk:1安全/2审阅/3危险
-  .cand_explanation(i) / .cand_path(i) / .cand_bytes(i) / .total_reclaimable()
+  .cand_explanation(i) / .cand_path(i) / .cand_bytes(i) / .cand_from_cache(i) / .total_reclaimable()
+clean_preview_cached(max_age_secs) -> CleanPreview  // 体积优先取快照缓存，大缓存秒出
 clean_execute(source_id, confirm) -> u32   // 0删除/1未知/2不存在/3需确认/4错误
+
+// M4 历史快照
+snapshot_record() -> u32                  // 对 rules 来源采集一次快照（写库）
+snapshot_growth(window_secs) -> GrowthReport        // 窗口两端差
+snapshot_growth_recent(window_secs) -> GrowthReport // 实时重扫 vs 最接近点位（短窗更准）
+  .entry_count() / .entry_path(i) / .entry_old(i) / .entry_new(i) / .entry_delta(i)
 ```
 
 - 磁盘结果以**扁平数组 + 子节点索引**表示：已扫描层级展开即时完成；更深层 UI 对子路径再 `disk_scan`（内存可控）。体积口径 `blocks*512`，已 `(dev,inode)` 去重。
 - 内存/进程走原生 API（Mach `host_statistics64`/`sysctl`、libproc），不解析 vm_stat/ps 文本。
 - **清理安全底线**：`clean_execute` 只接受来源 `id`，**路径由 rules 解析、调用方无法传任意路径**；`dangerous` 必须 `confirm=true`。清理器不绕过 rules。
+- **快照提速**：有定时快照后 `clean_preview_cached` 用缓存体积秒出（实测 26.9s→0.002s）；快照库 rusqlite bundled，只存元数据。
 - swift-bridge 注意：多个 opaque 类型需**各用独立 `extern "Rust"` 块**，否则 `&self` 归属无法推断。
 
 后续里程碑（示意，非最终签名）：

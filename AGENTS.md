@@ -47,14 +47,18 @@ Rust Core  +  SwiftUI UI  +  SQLite
 ```text
 Trace/
 ├── core/                 # Rust Core（业务核心，先看这里）
-│   ├── memory/           # 内存分析：system / process / pressure / swap
-│   ├── disk/             # 磁盘分析：scanner / index / duplicates / large_files
-│   ├── process/          # 进程分析：tree / stats / classification
-│   ├── cleaner/          # 清理引擎：xcode / gradle / android / npm / docker / system
-│   └── rules/            # 风险规则：safe / review / dangerous（★ 最关键）
-├── ui/                   # SwiftUI 前端（只做展示与交互）
-│   #                       通过 swift-bridge 调用 core
-├── ffi/                  # Rust <-> Swift 的 swift-bridge 桥接层
+│   ├── memory/           # 内存分析：Mach host_statistics64 + sysctl
+│   ├── disk/             # 磁盘分析：walk / scanner / index / duplicates / large_files
+│   ├── process/          # 进程分析：libproc 进程树 + 分类
+│   ├── cleaner/          # 清理引擎：preview + execute（路径由 rules 解析）
+│   ├── rules/            # 风险规则：来源注册表 + safe/review/dangerous（★ 最关键）
+│   └── ffi/              # swift-bridge 桥接层（每个 opaque 类型独立 extern 块）
+├── ui/                   # SwiftUI 菜单栏 App（MenuBarExtra + LSUIElement，只展示）
+│   ├── TraceApp.swift    #   入口（菜单栏图标 + 面板）
+│   ├── FFIBridge.swift   #   FFI 门面（取数 + 类型转换）
+│   ├── PanelView.swift   #   弹出面板（三数字概览）
+│   ├── CleanupView.swift #   清理卡片（风险色标 + 解释 + 确认）
+│   └── project.yml       #   XcodeGen 工程定义（不入库 .xcodeproj）
 └── AGENTS.md             # 本文件
 ```
 

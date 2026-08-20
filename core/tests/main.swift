@@ -84,4 +84,24 @@ guard guardCode == 1 else {
     exit(1)
 }
 print("OK: clean_execute 越权保护生效（未知来源被拒）")
+
+// M4：历史快照采集 + 增长归因。
+let recorded = snapshot_record()
+print("snapshot_record => 记录 \(recorded) 个目录")
+
+let growth = snapshot_growth(7 * 24 * 3600)
+print("snapshot_growth(7d) => \(growth.entry_count()) 项")
+for i in 0..<min(growth.entry_count(), 3) {
+    print("  \(growth.entry_path(i).toString()): Δ\(growth.entry_delta(i))B")
+}
+print("OK: snapshot FFI 可用")
+
+// M4：清理预览快照提速版（缓存有效期 24h）。
+let cached = clean_preview_cached(24 * 3600)
+print("clean_preview_cached => \(cached.cand_count()) 来源, 可回收 \(cached.total_reclaimable())B")
+for i in 0..<min(cached.cand_count(), 3) {
+    let src = cached.cand_from_cache(i) ? "缓存" : "实扫"
+    print("  \(cached.cand_name(i).toString()): \(cached.cand_bytes(i))B [\(src)]")
+}
+print("OK: clean_preview_cached FFI 可用")
 exit(0)

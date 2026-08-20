@@ -127,6 +127,8 @@ mod ffi {
         type CleanPreview;
 
         fn clean_preview() -> CleanPreview;
+        // 快照提速版：体积优先取历史快照缓存（未过期），大缓存秒出。
+        fn clean_preview_cached(max_age_secs: i64) -> CleanPreview;
         fn cand_count(&self) -> u32;
         fn cand_id(&self, i: u32) -> String;
         fn cand_name(&self, i: u32) -> String;
@@ -134,6 +136,7 @@ mod ffi {
         fn cand_explanation(&self, i: u32) -> String;
         fn cand_path(&self, i: u32) -> String;
         fn cand_bytes(&self, i: u32) -> u64;
+        fn cand_from_cache(&self, i: u32) -> bool;
         fn total_reclaimable(&self) -> u64;
     }
 
@@ -142,6 +145,23 @@ mod ffi {
     // 0=已删除,1=未知来源,2=不存在,3=需确认,4=IO错误。
     extern "Rust" {
         fn clean_execute(source_id: &str, confirm: bool) -> u32;
+    }
+
+    // 历史快照（M4）：采集 + 增长归因。
+    extern "Rust" {
+        // 对 rules 来源采集一次快照（写库）。返回记录目录数。
+        fn snapshot_record() -> u32;
+
+        type GrowthReport;
+        // 过去 window_secs 内的增长归因（按增长量降序，基于两点位差）。
+        fn snapshot_growth(window_secs: i64) -> GrowthReport;
+        // 最近 window_secs（短窗）增长：实时重扫 vs 最接近的历史点位。
+        fn snapshot_growth_recent(window_secs: i64) -> GrowthReport;
+        fn entry_count(&self) -> u32;
+        fn entry_path(&self, i: u32) -> String;
+        fn entry_old(&self, i: u32) -> u64;
+        fn entry_new(&self, i: u32) -> u64;
+        fn entry_delta(&self, i: u32) -> i64;
     }
 }
 
@@ -442,6 +462,13 @@ impl CleanPreview {
             .map(|c| c.size_bytes)
             .unwrap_or(0)
     }
+    fn cand_from_cache(&self, i: u32) -> bool {
+        self.plan
+            .candidates
+            .get(i as usize)
+            .map(|c| c.from_cache)
+            .unwrap_or(false)
+    }
     fn total_reclaimable(&self) -> u64 {
         self.plan.total_bytes()
     }
@@ -453,6 +480,60 @@ fn clean_preview() -> CleanPreview {
     }
 }
 
+fn clean_preview_cached(max_age_secs: i64) -> CleanPreview {
+    CleanPreview {
+        plan: cleaner::preview_cached(max_age_secs),
+    }
+}
+
 fn clean_execute(source_id: &str, confirm: bool) -> u32 {
     cleaner::execute(source_id, confirm).code()
+}-
+
+fn snapshot_record() -> u32 {
+    crate::snapshot::record_sources() as u32
+}
+
+pub struct GrowthReport {
+    entries: Vec<crate::snapshot::GrowthEntry>,
+}
+
+impl GrowthReport {
+    fn entry_count(&self) -> u32 {
+        self.entries.len() as u32
+    }
+    fn entry_path(&self, i: u32) -> String {
+        self.entries
+            .get(i as usize)
+            .map(|e| e.path.clone())
+            .unwrap_or_default()
+    }
+    fn entry_old(&self, i: u32) -> u64 {
+        self.entries.get(i as usize).map(|e| e.old_size).unwrap_or(0)
+    }
+    fn entry_new(&self, i: u32) -> u64 {
+        self.entries.get(i as usize).map(|e| e.new_size).unwrap_or(0)
+    }
+    fn entry_delta(&self, i: u32) -> i64 {
+        self.entries.get(i as usize).map(|e| e.delta()).unwrap_or(0)
+    }
+}
+
+fn snapshot_growth(window_secs: i64) -> GrowthReport {
+    let entries = match crate::snapshot::default_db_path() {
+        Some(db) => crate::snapshot::growth_since(&db, window_secs),
+        None => Vec::new(),
+    };
+    GrowthReport { entries }
+}
+
+fn snapshot_growth_recent(window_secs: i64) -> GrowthReport {
+    let entries = match crate::snapshot::default_db_path() {
+        Some(db) => {
+            let targets = crate::snapshot::watch_targets_from_rules();
+            crate::snapshot::growth_recent_live(&db, &targets, window_secs)
+        }
+        None => Vec::new(),
+    };
+    GrowthReport { entries }
 }

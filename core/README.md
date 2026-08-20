@@ -64,8 +64,16 @@ OK: swift-bridge Rust<->Swift 打通
   `execute(source_id, confirm)` **路径由 rules 解析、不接受任意路径**（越权保护），dangerous 必须 confirm。单测 5 项（含确认门槛、越权拒绝）。
   实测预览：本机识别 9 个来源、合计 ~93GB 可回收（Gradle 63G/CocoaPods 25G，Android AVD 正确标 dangerous）。
 - ✅ M3 已暴露 FFI：`clean_preview() -> CleanPreview`（逐候选读 id/name/risk/explanation/bytes）、`clean_execute(source_id, confirm) -> 码`。
-- ✅ SwiftUI 壳 [../ui/TraceApp.swift](../ui/TraceApp.swift)：逐级展开（DisclosureGroup 懒加载）；Xcode 工程 xcodegen 生成、`xcodebuild` 构建通过。
-- ⏭️ 下一步：把内存/进程/清理链路接入 SwiftUI（三数字主界面 + 清理卡片）；M4 历史快照。
+- ✅ **M4 历史快照**（[snapshot/](src/snapshot)，SQLite/rusqlite bundled）：只存 `path_hash + size + timestamp`，不存文件内容。
+  `record()` 对 rules 来源采集体积（复用 disk::scan）+ 保留策略（48h 前降采样为天级、90d 前删）；
+  增长归因 `growth_since`（窗口两端差）与 `growth_recent_live`（实时重扫 vs 最接近点位，短窗更准）。单测 4 项（内存/临时库）。
+- ✅ **清理提速**：`preview_cached(max_age)` 体积优先取快照缓存，缺失/过期才实扫。
+  实测：实扫预览 **26.9s → 缓存 0.002s**（约 1.3 万倍），大缓存（63GB Gradle）不再每次遍历。
+- ✅ M4 已暴露 FFI：`snapshot_record()`、`snapshot_growth(window)`、`snapshot_growth_recent(window)`、`clean_preview_cached(max_age)`（候选带 `from_cache` 标记）。
+- ✅ **SwiftUI 菜单栏 App**（[ui/](../ui)）：`MenuBarExtra(.window)` + `LSUIElement`，常驻状态栏、点图标弹面板、无 Dock 图标。
+  面板含三数字概览（内存/压力）+ 清理卡片（风险色标 + 解释 + 可回收体积），dangerous 弹二次确认。已用 Computer Use 实测渲染与确认弹窗。
+  拆分：[TraceApp](../ui/TraceApp.swift)（入口）/ [FFIBridge](../ui/FFIBridge.swift)（FFI 门面）/ [PanelView](../ui/PanelView.swift)（面板）/ [CleanupView](../ui/CleanupView.swift)（清理卡片）。
+- ⏭️ 下一步：定时采集调度（每小时基线 + FSEvents/唤醒补采）；增长归因接入 SwiftUI（"最近 1 小时谁占的"）；UI 清理预览切到 `clean_preview_cached`。
 
 ## Xcode 工程
 
