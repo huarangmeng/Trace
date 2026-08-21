@@ -12,11 +12,14 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
+use std::os::unix::fs::MetadataExt; // 文件占用口径 blocks*512
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
 use super::model::ScanConfig;
-use super::walk::{walk_parallel, WalkEvent};
+use super::walk::{walk_parallel, walk_parallel_cancellable, WalkEvent};
 
 /// 条目类型分类（product-design §4 筛选：按类型）。纯逻辑判断——按名称、
 /// 扩展名与路径标记推断，不触盘。分类是「判断」，按 AGENTS §5 收敛在 Rust 侧。
@@ -54,6 +57,20 @@ impl Category {
             Category::Code => 7,
         }
     }
+
+    /// 从 SQLite / FFI 稳定编码恢复分类；未知值保守回退 Other。
+    pub fn from_code(code: u32) -> Self {
+        match code {
+            1 => Category::Cache,
+            2 => Category::Log,
+            3 => Category::Build,
+            4 => Category::Media,
+            5 => Category::Document,
+            6 => Category::Archive,
+            7 => Category::Code,
+            _ => Category::Other,
+        }
+    }
 }
 
 /// 对某路径分类：先看路径标记（目录名/位置），再看文件扩展名。
@@ -68,8 +85,16 @@ pub fn classify(path: &Path, is_dir: bool) -> Category {
     // 1) 路径 / 目录名标记（对目录与文件都适用）。
     //    构建产物 / 依赖：删了通常能重建。
     const BUILD_DIRS: &[&str] = &[
-        "node_modules", "deriveddata", "target", "build", "dist", ".next", ".gradle",
-        "pods", ".build", "cmake-build",
+        "node_modules",
+        "deriveddata",
+        "target",
+        "build",
+        "dist",
+        ".next",
+        ".gradle",
+        "pods",
+        ".build",
+        "cmake-build",
     ];
     if BUILD_DIRS.iter().any(|d| name == *d) {
         return Category::Build;
@@ -103,8 +128,8 @@ pub fn classify(path: &Path, is_dir: bool) -> Category {
             "zip", "tar", "gz", "tgz", "bz2", "xz", "7z", "rar", "dmg", "pkg", "iso",
         ];
         const CODE_EXT: &[&str] = &[
-            "rs", "swift", "c", "h", "cpp", "hpp", "m", "mm", "java", "kt", "go", "py", "js",
-            "ts", "tsx", "jsx", "rb", "php", "sh", "json", "yaml", "yml", "toml", "xml",
+            "rs", "swift", "c", "h", "cpp", "hpp", "m", "mm", "java", "kt", "go", "py", "js", "ts",
+            "tsx", "jsx", "rb", "php", "sh", "json", "yaml", "yml", "toml", "xml",
         ];
         let e = ext.as_str();
         if LOG_EXT.contains(&e) {
@@ -151,6 +176,15 @@ pub struct DirEntry {
 /// 语义与 `scanner` 一致：占用口径 `blocks*512`，符号链接不计（不跟随），
 /// 不跨挂载点。目录项的体积为其子树合计，在本次列举内做 `(dev,ino)` 去重。
 pub fn list_dir(dir: &Path) -> Vec<DirEntry> {
+    list_dir_impl(dir, None).unwrap_or_default()
+}
+
+/// `list_dir` 的可取消版本。取消时返回 `None`，不会暴露不完整结果。
+pub fn list_dir_cancellable(dir: &Path, cancel: Arc<AtomicBool>) -> Option<Vec<DirEntry>> {
+    list_dir_impl(dir, Some(cancel))
+}
+
+fn list_dir_impl(dir: &Path, cancel: Option<Arc<AtomicBool>>) -> Option<Vec<DirEntry>> {
     // 1) 先用一次 read_dir 建立「当前层」条目集：拿到名字、类型与 mtime，空目录 /
     //    零字节文件也能出现在列表里。符号链接不计（与 walker 一致）。
     let mut order: Vec<OsString> = Vec::new();
@@ -158,6 +192,9 @@ pub fn list_dir(dir: &Path) -> Vec<DirEntry> {
     let mut meta_of: HashMap<OsString, (bool, u64)> = HashMap::new();
     if let Ok(rd) = fs::read_dir(dir) {
         for dent in rd.flatten() {
+            if cancel.as_ref().is_some_and(|c| c.load(Ordering::Acquire)) {
+                return None;
+            }
             let meta = match fs::symlink_metadata(dent.path()) {
                 Ok(m) => m,
                 Err(_) => continue,
@@ -186,7 +223,7 @@ pub fn list_dir(dir: &Path) -> Vec<DirEntry> {
     let mut buckets: HashMap<OsString, (u64, u64)> = HashMap::new();
     let mut seen: HashSet<(u64, u64)> = HashSet::new();
     let cfg = ScanConfig::new(dir.to_path_buf());
-    walk_parallel(&cfg, |event| {
+    let mut consume = |event| {
         if let WalkEvent::File {
             path,
             size,
@@ -211,7 +248,18 @@ pub fn list_dir(dir: &Path) -> Vec<DirEntry> {
             e.0 += size;
             e.1 += 1;
         }
-    });
+    };
+    let cancelled = match cancel {
+        Some(token) => walk_parallel_cancellable(&cfg, token, &mut consume),
+        None => {
+            walk_parallel(&cfg, &mut consume);
+            false
+        }
+    };
+    drop(consume);
+    if cancelled {
+        return None;
+    }
 
     // 3) 合并：按 read_dir 的条目集产出，体积/计数取自 buckets（缺省 0）。
     let mut out: Vec<DirEntry> = Vec::with_capacity(order.len());
@@ -238,6 +286,61 @@ pub fn list_dir(dir: &Path) -> Vec<DirEntry> {
             .then_with(|| b.is_dir.cmp(&a.is_dir))
             .then_with(|| a.path.cmp(&b.path))
     });
+    Some(out)
+}
+
+/// 「浅扫」：只 `read_dir` **一层**，立即返回本层条目。
+///
+/// 与 `list_dir` 的区别：**不遍历子树**。因此文件项 `size_bytes` 为自身精确
+/// 占用（`blocks*512`），但**目录项 `size_bytes`/`file_count` 为 0（未计算）**，
+/// 由调用方随后用 `dir_size` 按需（后台、逐个）补齐。
+///
+/// 用途：磁盘浏览器进入某层时**秒出列表**、可立即下钻，避免为算"每个子目录
+/// 深度合计"而全量遍历大子树造成的长时间阻塞（大目录可达数十秒）。
+///
+/// 排序未定（目录合计尚未知）；由调用方拿到合计后再排序。
+pub fn list_dir_shallow(dir: &Path) -> Vec<DirEntry> {
+    let mut out: Vec<DirEntry> = Vec::new();
+    let rd = match fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(_) => return out,
+    };
+    for dent in rd.flatten() {
+        let meta = match fs::symlink_metadata(dent.path()) {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        let ft = meta.file_type();
+        if ft.is_symlink() {
+            continue; // 符号链接不计（与 list_dir 一致）
+        }
+        let is_dir = ft.is_dir();
+        if !is_dir && !ft.is_file() {
+            continue; // 特殊文件跳过
+        }
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        // 文件：自身精确占用；目录：先置 0，待 dir_size 补齐。
+        let (size_bytes, file_count) = if is_dir {
+            (0, 0)
+        } else {
+            (meta.blocks() * 512, 1)
+        };
+        let path = dent.path();
+        let category = classify(&path, is_dir);
+        out.push(DirEntry {
+            path,
+            is_dir,
+            size_bytes,
+            file_count,
+            modified_secs: mtime,
+            category,
+        });
+    }
     out
 }
 

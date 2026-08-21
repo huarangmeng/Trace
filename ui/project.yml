@@ -1,7 +1,7 @@
 # XcodeGen 工程定义。生成命令：xcodegen generate（在 ui/ 目录下）。
 #
 # 接入 Rust core 的三件事：
-#   1) 预构建脚本跑 cargo build，产出 libtrace_core.a + generated/ 胶水；
+#   1) 预构建脚本跑 cargo build --release，产出优化版 libtrace_core.a + generated/ 胶水；
 #   2) 把 generated 的 Swift 胶水作为源码编入；
 #   3) 设置 bridging header（引入 swift-bridge 的 C 头），并链接 staticlib。
 name: Trace
@@ -17,9 +17,10 @@ settings:
     SWIFT_OBJC_BRIDGING_HEADER: ../core/generated/BridgingHeader.h
     HEADER_SEARCH_PATHS:
       - $(SRCROOT)/../core/generated
-    # 静态库搜索路径：debug 构建产物目录。
+    # 静态库搜索路径：release 优化产物目录（磁盘遍历是性能敏感紧循环，
+    # 必须链接优化版；debug 版实测慢 ~2x）。
     LIBRARY_SEARCH_PATHS:
-      - $(SRCROOT)/../core/target/debug
+      - $(SRCROOT)/../core/target/release
     OTHER_LDFLAGS:
       - -ltrace_core
     SWIFT_VERSION: "6.0"
@@ -33,15 +34,16 @@ targets:
       - path: .
         includes:
           - "*.swift"
-      # Rust 侧 swift-bridge 生成的 Swift 胶水（随 cargo build 刷新）。
+      # Rust 侧 swift-bridge 生成的 Swift 胶水（随 cargo build --release 刷新）。
       - path: ../core/generated/SwiftBridgeCore.swift
       - path: ../core/generated/trace-core/trace-core.swift
     preBuildScripts:
       - name: Build Rust core (cargo)
         # 保证 staticlib 与生成胶水始终最新，再由 Xcode 链接。
+        # 用 --release：磁盘遍历是性能敏感紧循环，必须链接优化版。
         script: |
           cd "$SRCROOT/../core"
-          cargo build
+          cargo build --release
         basedOnDependencyAnalysis: false
     settings:
       base:

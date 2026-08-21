@@ -12,7 +12,7 @@
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
@@ -61,8 +61,11 @@ impl Queue {
     }
 
     fn push(&self, dir: PathBuf) {
-        self.pending.fetch_add(1, Ordering::SeqCst);
         let mut g = self.inner.lock().unwrap();
+        if g.done {
+            return;
+        }
+        self.pending.fetch_add(1, Ordering::SeqCst);
         g.stack.push(dir);
         self.cv.notify_one();
     }
@@ -88,6 +91,17 @@ impl Queue {
             self.cv.notify_all();
         }
     }
+
+    /// 取消遍历：丢弃尚未开始的目录任务并唤醒所有等待中的 worker。
+    ///
+    /// `pending` 无需归零：取消后 `done=true` 已决定终止；正在处理的 worker
+    /// 仍会各自 `finish_one`，但不会再依赖 pending 触发退出。
+    fn cancel(&self) {
+        let mut g = self.inner.lock().unwrap();
+        g.stack.clear();
+        g.done = true;
+        self.cv.notify_all();
+    }
 }
 
 /// 并行遍历 `config.root`，把每个事件交给单线程 `consume` 回调处理。
@@ -95,6 +109,28 @@ impl Queue {
 /// `consume` 在调用线程（通常是主线程）串行执行，因此其内部状态（去重集合、
 /// 聚合器、top-N 堆等）无需加锁。遍历本身在 N 个后台 worker 上并行。
 pub(crate) fn walk_parallel<F: FnMut(WalkEvent)>(config: &ScanConfig, mut consume: F) {
+    let cancel = Arc::new(AtomicBool::new(false));
+    walk_parallel_inner(config, cancel, &mut consume);
+}
+
+/// 可取消的并行遍历。外部把 `cancel` 置为 true 后，worker 会停止读取新条目、
+/// 清空待处理目录队列并退出；函数仍会排空已在通道中的少量事件后返回。
+///
+/// 返回 true 表示遍历因取消而提前结束。
+pub(crate) fn walk_parallel_cancellable<F: FnMut(WalkEvent)>(
+    config: &ScanConfig,
+    cancel: Arc<AtomicBool>,
+    mut consume: F,
+) -> bool {
+    walk_parallel_inner(config, Arc::clone(&cancel), &mut consume);
+    cancel.load(Ordering::Acquire)
+}
+
+fn walk_parallel_inner<F: FnMut(WalkEvent)>(
+    config: &ScanConfig,
+    cancel: Arc<AtomicBool>,
+    consume: &mut F,
+) {
     let (tx, rx): (SyncSender<WalkEvent>, Receiver<WalkEvent>) =
         sync_channel(config.channel_capacity);
 
@@ -107,10 +143,20 @@ pub(crate) fn walk_parallel<F: FnMut(WalkEvent)>(config: &ScanConfig, mut consum
     for _ in 0..threads {
         let queue = Arc::clone(&queue);
         let tx = tx.clone();
+        let cancel = Arc::clone(&cancel);
         workers.push(thread::spawn(move || {
             while let Some(dir) = queue.pop() {
-                process_dir(&queue, &dir, root_dev, cross_mounts, &tx);
+                if cancel.load(Ordering::Acquire) {
+                    queue.cancel();
+                    queue.finish_one();
+                    break;
+                }
+                process_dir(&queue, &dir, root_dev, cross_mounts, &tx, &cancel);
                 queue.finish_one();
+                if cancel.load(Ordering::Acquire) {
+                    queue.cancel();
+                    break;
+                }
             }
         }));
     }
@@ -133,7 +179,11 @@ fn process_dir(
     root_dev: Option<u64>,
     cross_mounts: bool,
     tx: &SyncSender<WalkEvent>,
+    cancel: &AtomicBool,
 ) {
+    if cancel.load(Ordering::Acquire) {
+        return;
+    }
     let rd = match fs::read_dir(dir) {
         Ok(rd) => rd,
         Err(_) => {
@@ -144,6 +194,9 @@ fn process_dir(
     let _ = tx.send(WalkEvent::Dir);
 
     for dent in rd {
+        if cancel.load(Ordering::Acquire) {
+            return;
+        }
         let dent = match dent {
             Ok(d) => d,
             Err(_) => {

@@ -133,12 +133,57 @@ struct DirEntryInfo: Identifiable {
     let name: String
     let path: String
     let isDir: Bool
-    let bytes: UInt64     // 文件为自身占用；目录为其子树合计（已去重）
-    let fileCount: UInt64
+    var bytes: UInt64     // 文件为自身占用；目录为其子树合计（已去重）。目录在浅扫阶段为 0，后台补齐。
+    var fileCount: UInt64
     let modifiedSecs: UInt64  // 最近修改时间（Unix 秒），供按时间排序
     let category: EntryCategory
 
+    /// 目录占用是否已算出。文件恒为 true；目录在浅扫阶段为 false，后台补齐后置 true。
+    var sizeComputed: Bool = true
+
     var ratio: Double = 0 // 占当前层合计的比例（由门面填充，供占比条使用）
+}
+
+/// 可取消的后台目录全量扫描任务。封装 swift-bridge 生成类型，避免 UI 泄露 FFI 细节。
+final class DiskScanJob {
+    private let handle: DirScanHandle
+
+    init(path: String) {
+        handle = disk_list_start(path)
+    }
+
+    var isDone: Bool { handle.scan_done() }
+    var hasResult: Bool { handle.scan_has_result() }
+
+    func cancel() {
+        handle.scan_cancel()
+    }
+
+    /// 仅在 `isDone == true` 后读取。被取消的任务返回空列表。
+    func result() -> [DirEntryInfo] {
+        let n = handle.scan_entry_count()
+        var maxBytes: UInt64 = 0
+        for i in 0..<n { maxBytes = max(maxBytes, handle.scan_entry_bytes(i)) }
+
+        var out: [DirEntryInfo] = []
+        out.reserveCapacity(Int(n))
+        for i in 0..<n {
+            let bytes = handle.scan_entry_bytes(i)
+            out.append(DirEntryInfo(
+                id: handle.scan_entry_path(i).toString(),
+                name: handle.scan_entry_name(i).toString(),
+                path: handle.scan_entry_path(i).toString(),
+                isDir: handle.scan_entry_is_dir(i),
+                bytes: bytes,
+                fileCount: handle.scan_entry_file_count(i),
+                modifiedSecs: handle.scan_entry_modified(i),
+                category: EntryCategory(rawValue: handle.scan_entry_category(i)) ?? .other,
+                sizeComputed: true,
+                ratio: maxBytes == 0 ? 0 : Double(bytes) / Double(maxBytes)
+            ))
+        }
+        return out
+    }
 }
 
 /// 删除某路径的安全评估（来自 Rust cleaner::assess）。
@@ -236,7 +281,9 @@ struct DiskFilter {
     /// 某条目是否通过筛选。
     func matches(_ e: DirEntryInfo) -> Bool {
         if !categories.isEmpty && !categories.contains(e.category) { return false }
-        if e.bytes < size.minBytes { return false }
+        // 目录浅扫阶段体积未知：先保留在列表中，避免因 bytes=0 被误过滤；
+        // 后台精确结果到达后再按真实体积应用筛选。
+        if e.sizeComputed && e.bytes < size.minBytes { return false }
         // 时间窗：mtime 早于窗口起点则过滤（0 表示未知时间，宽松放行）。
         let since = time.sinceSecs
         if since > 0 && e.modifiedSecs != 0 && e.modifiedSecs < since { return false }
@@ -421,12 +468,55 @@ enum TraceCore {
     }
 
     /// 列出某目录的直接子项（文件 + 子目录），每项带占用与文件数，已按占用降序。
-    /// 供磁盘浏览器逐级下钻：进入哪层就列哪层，内存只驻留当前层。
-    /// 每项的 `ratio` 以「当前层最大项」为基准，便于占比条一眼看出相对大小。
+    /// **全量版**：目录项体积为其整棵子树合计——大目录会较慢（遍历整棵子树）。
+    /// 磁盘浏览器默认改用历史缓存/`listDirShallow` + `startDirScan` 两阶段加载。
     static func listDir(_ path: String) -> [DirEntryInfo] {
         let listing = disk_list_dir(path)
+        return readListing(listing, computed: true)
+    }
+
+    /// 从 SQLite 读取上一次完整目录列表。nil 表示从未缓存；空数组表示缓存为空目录。
+    static func cachedDir(_ path: String) -> [DirEntryInfo]? {
+        let listing = disk_list_cached(path)
+        guard listing.listing_found() else { return nil }
+        return readListing(listing, computed: true)
+    }
+
+    /// 浅扫：只列一层，**秒出**。文件项含精确占用；目录项 bytes=0 且
+    /// `sizeComputed=false`，后台完整扫描结束后统一替换为精确结果。
+    static func listDirShallow(_ path: String) -> [DirEntryInfo] {
+        let listing = disk_list_shallow(path)
+        // 浅扫阶段：目录未算合计，故标记 sizeComputed = 目录? false : true。
         let n = listing.entry_count()
-        let maxBytes = n > 0 ? listing.entry_bytes(0) : 0  // 已降序，首项最大
+        var out: [DirEntryInfo] = []
+        out.reserveCapacity(Int(n))
+        for i in 0..<n {
+            let isDir = listing.entry_is_dir(i)
+            out.append(DirEntryInfo(
+                id: listing.entry_path(i).toString(),
+                name: listing.entry_name(i).toString(),
+                path: listing.entry_path(i).toString(),
+                isDir: isDir,
+                bytes: listing.entry_bytes(i),
+                fileCount: listing.entry_file_count(i),
+                modifiedSecs: listing.entry_modified(i),
+                category: EntryCategory(rawValue: listing.entry_category(i)) ?? .other,
+                sizeComputed: !isDir  // 文件已知；目录待补
+            ))
+        }
+        return out
+    }
+
+    /// 启动可取消的后台全量扫描。调用立即返回，结果保留全局 inode 去重语义。
+    static func startDirScan(_ path: String) -> DiskScanJob {
+        DiskScanJob(path: path)
+    }
+
+    /// 把一个 DirListing 读成 [DirEntryInfo]（ratio 以最大项为基准）。
+    private static func readListing(_ listing: DirListingRef, computed: Bool) -> [DirEntryInfo] {
+        let n = listing.entry_count()
+        var maxBytes: UInt64 = 0
+        for i in 0..<n { maxBytes = max(maxBytes, listing.entry_bytes(i)) }
         var out: [DirEntryInfo] = []
         out.reserveCapacity(Int(n))
         for i in 0..<n {
@@ -440,6 +530,7 @@ enum TraceCore {
                 fileCount: listing.entry_file_count(i),
                 modifiedSecs: listing.entry_modified(i),
                 category: EntryCategory(rawValue: listing.entry_category(i)) ?? .other,
+                sizeComputed: computed,
                 ratio: maxBytes == 0 ? 0 : Double(bytes) / Double(maxBytes)
             ))
         }

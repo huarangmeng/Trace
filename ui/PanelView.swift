@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// 增长归因的时间窗。1 小时用实时重扫（更准），更长窗口用两端点位差。
+/// 增长归因的时间窗。首屏一律只查询 SQLite 历史点位，不触发实时重扫。
 enum GrowthWindow: String, CaseIterable, Identifiable {
     case hour1 = "1 小时"
     case hours24 = "24 小时"
@@ -14,8 +14,6 @@ enum GrowthWindow: String, CaseIterable, Identifiable {
         case .days7: return 7 * 24 * 3600
         }
     }
-    /// 短窗（1 小时）用实时重扫 vs 最接近点位，避免整点相位误差。
-    var useLiveRescan: Bool { self == .hour1 }
 }
 
 // 面板的共享状态：内存概览 + 清理来源 + 增长归因。所有取数在后台线程，避免卡 UI。
@@ -68,13 +66,13 @@ final class PanelModel: ObservableObject {
         }
     }
 
-    /// 分析增长归因：先采集一次快照建立"当前点"，再按窗口查询。
-    /// 1 小时窗用实时重扫 vs 最接近历史点位；更长窗用两端点位差。
+    /// 查询 SQLite 中已有的增长归因。首屏/时间窗切换绝不触发磁盘重扫。
+    /// 自动调度器后台补采完成后会通知视图再次调用本函数。
     func analyzeGrowth() {
         analyzingGrowth = true
         let window = growthWindow
         Task {
-            let items = await Self.fetchGrowth(window)
+            let items = await Self.fetchGrowthCached(window)
             // 只在窗口未变时应用结果，避免竞态覆盖。
             if window == self.growthWindow {
                 self.growth = items
@@ -94,7 +92,7 @@ final class PanelModel: ObservableObject {
             self.collecting = false
             // 采集后重新分析增长（可能刚补了"当前点"）。
             self.analyzingGrowth = true
-            let items = await Self.fetchGrowthNoRecord(window)
+            let items = await Self.fetchGrowthCached(window)
             if window == self.growthWindow {
                 self.growth = items
                 self.analyzingGrowth = false
@@ -139,25 +137,14 @@ final class PanelModel: ObservableObject {
     private static func runClean(_ id: String, _ confirm: Bool) async -> CleanResult {
         await Task.detached(priority: .userInitiated) { TraceCore.cleanExecute(id, confirm: confirm) }.value
     }
-    private static func fetchGrowth(_ window: GrowthWindow) async -> [GrowthItem] {
-        await Task.detached(priority: .userInitiated) {
-            // 先采集一次快照，确保有"当前点"可对比。
-            TraceCore.snapshotRecord()
-            return window.useLiveRescan
-                ? TraceCore.growthRecent(windowSecs: window.seconds)
-                : TraceCore.growthSince(windowSecs: window.seconds)
-        }.value
-    }
     // 手动采集心跳（不受间隔/压力节流，决策仍在 Rust）。
     private static func runManualTick() async -> TickOutcome {
         await Task.detached(priority: .userInitiated) { TraceCore.snapshotTick(.manual) }.value
     }
-    // 查询增长但不再自行采集（调用方已通过 tick 采过"当前点"）。
-    private static func fetchGrowthNoRecord(_ window: GrowthWindow) async -> [GrowthItem] {
+    // 纯 SQLite 查询：不采集、不做 live rescan，保证首屏与切窗毫秒级返回。
+    private static func fetchGrowthCached(_ window: GrowthWindow) async -> [GrowthItem] {
         await Task.detached(priority: .userInitiated) {
-            window.useLiveRescan
-                ? TraceCore.growthRecent(windowSecs: window.seconds)
-                : TraceCore.growthSince(windowSecs: window.seconds)
+            TraceCore.growthSince(windowSecs: window.seconds)
         }.value
     }
 }
@@ -201,6 +188,10 @@ struct PanelView: View {
             model.refreshMemory()
             model.refreshDisk()
             model.refreshCleanSources()
+            model.analyzeGrowth()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .traceSnapshotDidUpdate)) { _ in
+            // 后台完整采集已落库；只重查 SQLite，不再触发采集。
             model.analyzeGrowth()
         }
     }

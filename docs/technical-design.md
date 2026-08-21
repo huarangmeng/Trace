@@ -141,7 +141,27 @@ CREATE TABLE path_dict (
     path_hash BLOB PRIMARY KEY,
     path      TEXT NOT NULL
 );
+
+-- 磁盘浏览器跨启动首屏：每个父目录只保留最近一次完整结果
+CREATE TABLE browser_listing_meta (
+    parent_hash BLOB PRIMARY KEY,
+    taken_at    INTEGER NOT NULL
+);
+CREATE TABLE browser_listing_cache (
+    parent_hash   BLOB NOT NULL,
+    child_hash    BLOB NOT NULL,
+    is_dir        INTEGER NOT NULL,
+    size_bytes    INTEGER NOT NULL,
+    file_count    INTEGER NOT NULL,
+    modified_secs INTEGER NOT NULL,
+    category      INTEGER NOT NULL,
+    PRIMARY KEY(parent_hash, child_hash)
+);
 ```
+
+浏览器缓存只在**完整、未取消的扫描**结束后事务写入；启动/切回目录时按
+“内存 LRU → SQLite 最近完整结果 → 首次浅扫”取首屏，同时后台实时校准。最多
+保留 32 个父目录，单层超过 4096 项不持久化，避免数据库和首屏读取无界增长。
 
 采集策略（**每小时基线 + 事件补采 + 手动**）：
 
@@ -161,7 +181,9 @@ CREATE TABLE path_dict (
 查询方式（让"最近 1 小时"真正准）：
 
 - **过去 N 天增长**：同 `path_hash` 在时间窗两端 `size_bytes` 差。
-- **最近 1 小时（短窗）**：对关注目录做一次**快速实时重扫（live）** 与最接近 `now − 1h` 的快照相减，而非"两张整点快照相减"，避免相位偏差。
+- **最近 1 小时（短窗）**：首屏先查 SQLite 历史点位，绝不阻塞实时重扫；
+  启动/心跳补采完整落库后通知 UI 重查。用户显式点“立即采集”可获取当前点，
+  在首屏速度与短窗精度之间保持清晰边界。
 
 保留与降采样（契合"自身极轻"）：
 
@@ -187,6 +209,10 @@ disk_scan(path, max_depth) -> DiskScanResult   // opaque 句柄，持有扁平�
   .node_child_count(node) / .node_child_index(node, i)  // i-th 子目录的节点索引
 disk_large_files(path, top_n, min_size) -> LargeFilesResult   // top-N 大文件
 disk_duplicates(path, min_size) -> DuplicatesResult           // 重复文件组
+disk_list_shallow(path) -> DirListing        // 只 read_dir 一层，首屏毫秒级返回
+disk_list_start(path) -> DirScanHandle       // Rust 后台全量扫描，可轮询/取消
+  .scan_done() / .scan_cancel()
+  .scan_entry_count() / .scan_entry_path(i) / .scan_entry_bytes(i) / ...
 
 // M2 内存
 memory_overview() -> MemorySummary   // total/used/free/wired/compressed/app/cached
@@ -216,7 +242,11 @@ snapshot_growth_recent(window_secs) -> GrowthReport // 实时重扫 vs 最接近
   .entry_count() / .entry_path(i) / .entry_old(i) / .entry_new(i) / .entry_delta(i)
 ```
 
-- 磁盘结果以**扁平数组 + 子节点索引**表示：已扫描层级展开即时完成；更深层 UI 对子路径再 `disk_scan`（内存可控）。体积口径 `blocks*512`，已 `(dev,inode)` 去重。
+- 磁盘浏览器采用**缓存优先的两阶段加载**：命中会话级有界 LRU 时先展示上次完整
+  结果；首次进入才用 `disk_list_shallow` 列当前层（目录占用暂未知）。两种情况都
+  由 `DirScanHandle` 在 Rust 后台做一次完整流式扫描，完成后原子替换精确合计并
+  更新缓存。下钻会取消旧句柄并清空 walker 队列，避免多个扫描重叠抢盘。体积口径
+  `blocks*512`，保持跨兄弟目录的全局 `(dev,inode)` 去重。
 - 内存/进程走原生 API（Mach `host_statistics64`/`sysctl`、libproc），不解析 vm_stat/ps 文本。
 - **清理安全底线**：`clean_execute` 只接受来源 `id`，**路径由 rules 解析、调用方无法传任意路径**；`dangerous` 必须 `confirm=true`。清理器不绕过 rules。
 - **快照提速**：有定时快照后 `clean_preview_cached` 用缓存体积秒出（实测 26.9s→0.002s）；快照库 rusqlite bundled，只存元数据。
@@ -225,7 +255,6 @@ snapshot_growth_recent(window_secs) -> GrowthReport // 实时重扫 vs 最接近
 后续里程碑（示意，非最终签名）：
 
 ```text
-disk_scan 进度/取消（长任务化）：ScanHandle + poll + cancel
 process kill_idle(pid) // 终止空闲 Daemon
 snapshot 采样/增长归因（M4）
 ```

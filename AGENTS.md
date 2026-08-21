@@ -36,7 +36,8 @@ Rust Core  +  SwiftUI UI  +  SQLite
 
 - **Rust Core**：所有重活（文件遍历、并行统计、系统 API 调用、清理引擎、后台 watcher）都在这里。
 - **SwiftUI**：仅做 UI 展示与交互，通过 **swift-bridge** 调用 Rust Core。UI 层不写业务逻辑。
-- **SQLite**：轻量历史快照，**只记录 `path hash + size + timestamp`，不记录文件内容**。
+- **SQLite**：轻量历史快照 + 磁盘浏览器最近完整列表缓存；**只存路径映射、
+  体积、mtime、类型、时间戳等元数据，不记录文件内容**。
 
 > 技术栈为最终决策：**Rust + SwiftUI + swift-bridge + SQLite**，不再对比或引入替代方案。
 
@@ -58,6 +59,7 @@ Trace/
 │   ├── TraceApp.swift    #   入口（菜单栏图标 + 面板 + 装配采集调度器）
 │   ├── FFIBridge.swift   #   FFI 门面（取数 + 类型转换）
 │   ├── PanelView.swift   #   弹出面板 + 共享状态（三数字概览）
+│   ├── DiskExplorerView.swift # 磁盘浏览器（缓存优先两阶段扫描 + 下钻/筛选/选择）
 │   ├── GrowthView.swift  #   增长归因"谁占的"（时间窗 1h/24h/7d）
 │   ├── CleanupView.swift #   清理卡片（风险色标 + 解释 + 确认）
 │   ├── SnapshotScheduler.swift #   采集调度触发器（心跳/启动/唤醒/突发，只敲不决策）
@@ -116,11 +118,12 @@ Trace/
 
 ```bash
 cd core
-cargo build            # 编译 Rust core + 触发 swift-bridge 生成 generated/
+cargo build --release  # UI 使用优化版 Rust core；同时触发 swift-bridge 生成 generated/
 bash scripts/smoke.sh  # 端到端验证 swift-bridge 打通（应输出 health_number() = 42）
 ```
 
-产物 `core/target/debug/libtrace_core.a` 供 SwiftUI（[ui/](./ui)）链接。细节见 [core/README.md](./core/README.md)。
+UI 链接 `core/target/release/libtrace_core.a`；磁盘遍历不得链接未优化的 debug
+staticlib（实测明显变慢）。细节见 [core/README.md](./core/README.md)。
 
 建议阅读路径：
 

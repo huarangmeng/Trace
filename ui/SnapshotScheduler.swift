@@ -1,5 +1,10 @@
 import AppKit
 
+extension Notification.Name {
+    /// Rust 后台快照已完整写入 SQLite；UI 收到后只需重查缓存，不得再次触发扫描。
+    static let traceSnapshotDidUpdate = Notification.Name("com.trace.snapshot.didUpdate")
+}
+
 // 定时采集调度器：只负责"什么时候敲一下 Rust"，是否真的采集由 Rust snapshot_tick
 // 决策（距上次多久 + 内存压力 + 触发来源）。分层与 AGENTS.md §5 一致：UI/调度不含业务判断。
 //
@@ -35,7 +40,8 @@ final class SnapshotScheduler {
         activity.qualityOfService = .background            // 不与用户任务争资源
         activity.schedule { completion in
             // 该 block 已在后台队列执行。只调用 Rust 决策，不碰实例状态。
-            _ = SnapshotScheduler.performTick(.heartbeat)
+            let outcome = SnapshotScheduler.performTick(.heartbeat)
+            SnapshotScheduler.publishIfRecorded(outcome)
             completion(.finished)
         }
 
@@ -76,7 +82,16 @@ final class SnapshotScheduler {
     // 在后台队列执行一次 tick（采集是 I/O 重活，绝不放主线程）。
     private static func performTickAsync(_ reason: TickReason) {
         DispatchQueue.global(qos: .background).async {
-            _ = performTick(reason)
+            let outcome = performTick(reason)
+            publishIfRecorded(outcome)
+        }
+    }
+
+    /// 仅在完整采集已落库后通知 UI；通知切回主线程，避免 SwiftUI 跨线程更新。
+    private static func publishIfRecorded(_ outcome: TickOutcome) {
+        guard outcome.didRecord else { return }
+        DispatchQueue.main.async {
+            NotificationCenter.default.post(name: .traceSnapshotDidUpdate, object: nil)
         }
     }
 

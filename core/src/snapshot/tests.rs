@@ -63,6 +63,82 @@ fn store_insert_and_bounds() {
 }
 
 #[test]
+fn browser_listing_cache_roundtrips_and_preserves_empty() {
+    let mut conn = store::open_in_memory().unwrap();
+    let rows = vec![
+        (
+            11,
+            store::BrowserListingRow {
+                path: "/home/A".into(),
+                is_dir: true,
+                size_bytes: 1234,
+                file_count: 7,
+                modified_secs: 99,
+                category: 3,
+            },
+        ),
+        (
+            12,
+            store::BrowserListingRow {
+                path: "/home/file.txt".into(),
+                is_dir: false,
+                size_bytes: 4096,
+                file_count: 1,
+                modified_secs: 100,
+                category: 5,
+            },
+        ),
+    ];
+    store::replace_browser_listing(&mut conn, 10, "/home", 1000, &rows, 32).unwrap();
+
+    let (taken_at, loaded) = store::browser_listing(&conn, 10).unwrap().unwrap();
+    assert_eq!(taken_at, 1000);
+    assert_eq!(loaded.len(), 2);
+    assert_eq!(loaded[0].path, "/home/A");
+    assert_eq!(loaded[0].size_bytes, 1234);
+    assert!(loaded[0].is_dir);
+    assert_eq!(loaded[1].path, "/home/file.txt");
+    assert_eq!(loaded[1].category, 5);
+
+    // 空目录也必须能区分“已有完整空缓存”和“从未缓存”。
+    store::replace_browser_listing(&mut conn, 20, "/empty", 2000, &[], 32).unwrap();
+    let (empty_at, empty) = store::browser_listing(&conn, 20).unwrap().unwrap();
+    assert_eq!(empty_at, 2000);
+    assert!(empty.is_empty());
+    assert!(store::browser_listing(&conn, 999).unwrap().is_none());
+}
+
+#[test]
+fn browser_listing_cache_prunes_and_deletes() {
+    let mut conn = store::open_in_memory().unwrap();
+    let row = |path: &str| {
+        vec![(
+            hash_path(std::path::Path::new(path)),
+            store::BrowserListingRow {
+                path: path.into(),
+                is_dir: true,
+                size_bytes: 1,
+                file_count: 1,
+                modified_secs: 1,
+                category: 0,
+            },
+        )]
+    };
+
+    store::replace_browser_listing(&mut conn, 1, "/p1", 100, &row("/p1/a"), 2).unwrap();
+    store::replace_browser_listing(&mut conn, 2, "/p2", 200, &row("/p2/a"), 2).unwrap();
+    store::replace_browser_listing(&mut conn, 3, "/p3", 300, &row("/p3/a"), 2).unwrap();
+
+    assert!(store::browser_listing(&conn, 1).unwrap().is_none());
+    assert!(store::browser_listing(&conn, 2).unwrap().is_some());
+    assert!(store::browser_listing(&conn, 3).unwrap().is_some());
+
+    store::delete_browser_listings(&mut conn, &[2]).unwrap();
+    assert!(store::browser_listing(&conn, 2).unwrap().is_none());
+    assert!(store::browser_listing(&conn, 3).unwrap().is_some());
+}
+
+#[test]
 fn record_and_growth_over_dirs() {
     let root = temp_dir("record");
     let db = root.join("snap.db");

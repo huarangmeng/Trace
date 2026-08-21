@@ -24,7 +24,9 @@ mod volume;
 mod walk;
 
 pub use duplicates::{find_duplicates, DuplicateGroup};
-pub use explorer::{child_dir_names, classify, list_dir, Category, DirEntry};
+pub use explorer::{
+    child_dir_names, classify, list_dir, list_dir_cancellable, list_dir_shallow, Category, DirEntry,
+};
 pub use index::{DeltaKind, DirDelta, DirIndex};
 pub use large_files::{find_large_files, LargeFile};
 pub use model::{DirNode, FlatNode, FlatTree, ScanConfig, ScanStats};

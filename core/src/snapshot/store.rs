@@ -3,9 +3,11 @@
 //! 表设计（见 docs/technical-design.md §4.6）：只存元数据，不存文件内容。
 //! - dir_snapshot：目录体积随时间的点位（path 用 hash 存，降体积/隐私）。
 //! - path_dict：path_hash -> 真实路径的本机映射（仅本机，便于展示）。
+//! - browser_listing_*：磁盘浏览器最近一次完整目录列表（跨启动首屏缓存）。
 
 use rusqlite::{params, Connection, Result};
 use std::path::Path;
+use std::time::Duration;
 
 /// 一条目录快照点位。
 #[derive(Debug, Clone)]
@@ -14,9 +16,21 @@ pub struct SnapshotRow {
     pub taken_at: i64,
 }
 
+/// 磁盘浏览器缓存中的一个直接子项（纯元数据，不含文件内容）。
+#[derive(Debug, Clone)]
+pub struct BrowserListingRow {
+    pub path: String,
+    pub is_dir: bool,
+    pub size_bytes: u64,
+    pub file_count: u64,
+    pub modified_secs: u64,
+    pub category: u32,
+}
+
 /// 打开（或创建）快照库并确保 schema 就位。
 pub fn open(path: &Path) -> Result<Connection> {
     let conn = Connection::open(path)?;
+    conn.busy_timeout(Duration::from_secs(2))?;
     init_schema(&conn)?;
     Ok(conn)
 }
@@ -25,6 +39,7 @@ pub fn open(path: &Path) -> Result<Connection> {
 #[cfg(test)]
 pub fn open_in_memory() -> Result<Connection> {
     let conn = Connection::open_in_memory()?;
+    conn.busy_timeout(Duration::from_secs(2))?;
     init_schema(&conn)?;
     Ok(conn)
 }
@@ -45,6 +60,23 @@ fn init_schema(conn: &Connection) -> Result<()> {
             path_hash INTEGER PRIMARY KEY,
             path      TEXT NOT NULL
         );
+
+        CREATE TABLE IF NOT EXISTS browser_listing_meta (
+            parent_hash INTEGER PRIMARY KEY,
+            taken_at    INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS browser_listing_cache (
+            parent_hash   INTEGER NOT NULL,
+            child_hash    INTEGER NOT NULL,
+            is_dir        INTEGER NOT NULL,
+            size_bytes    INTEGER NOT NULL,
+            file_count    INTEGER NOT NULL,
+            modified_secs INTEGER NOT NULL,
+            category      INTEGER NOT NULL,
+            PRIMARY KEY(parent_hash, child_hash)
+        );
+        CREATE INDEX IF NOT EXISTS idx_browser_listing_parent
+            ON browser_listing_cache(parent_hash);
         ",
     )
 }
@@ -67,6 +99,138 @@ pub fn insert_batch(
             snap.execute(params![hash, *size as i64, taken_at])?;
             dict.execute(params![hash, path])?;
         }
+    }
+    tx.commit()
+}
+
+/// 原子替换某目录最近一次完整浏览器列表，并按 LRU 时间保留最多 `max_parents`
+/// 个父目录。`rows` 可为空（空目录仍由 meta 表表示“缓存存在”）。
+pub fn replace_browser_listing(
+    conn: &mut Connection,
+    parent_hash: i64,
+    parent_path: &str,
+    taken_at: i64,
+    rows: &[(i64, BrowserListingRow)],
+    max_parents: usize,
+) -> Result<()> {
+    let tx = conn.transaction()?;
+    tx.execute(
+        "INSERT INTO path_dict(path_hash, path) VALUES (?1, ?2)
+         ON CONFLICT(path_hash) DO UPDATE SET path=excluded.path",
+        params![parent_hash, parent_path],
+    )?;
+    tx.execute(
+        "DELETE FROM browser_listing_cache WHERE parent_hash=?1",
+        params![parent_hash],
+    )?;
+    {
+        let mut dict = tx.prepare(
+            "INSERT INTO path_dict(path_hash, path) VALUES (?1, ?2)
+             ON CONFLICT(path_hash) DO UPDATE SET path=excluded.path",
+        )?;
+        let mut item = tx.prepare(
+            "INSERT INTO browser_listing_cache(
+                parent_hash, child_hash, is_dir, size_bytes, file_count,
+                modified_secs, category
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        )?;
+        for (child_hash, row) in rows {
+            dict.execute(params![child_hash, row.path])?;
+            item.execute(params![
+                parent_hash,
+                child_hash,
+                row.is_dir as i64,
+                row.size_bytes as i64,
+                row.file_count as i64,
+                row.modified_secs as i64,
+                row.category as i64,
+            ])?;
+        }
+    }
+    tx.execute(
+        "INSERT INTO browser_listing_meta(parent_hash, taken_at) VALUES (?1, ?2)
+         ON CONFLICT(parent_hash) DO UPDATE SET taken_at=excluded.taken_at",
+        params![parent_hash, taken_at],
+    )?;
+
+    // 按最近刷新时间保留有限父目录；先删 meta，再清理孤儿明细。
+    tx.execute(
+        "DELETE FROM browser_listing_meta
+         WHERE parent_hash NOT IN (
+             SELECT parent_hash FROM browser_listing_meta
+             ORDER BY taken_at DESC LIMIT ?1
+         )",
+        params![max_parents as i64],
+    )?;
+    tx.execute(
+        "DELETE FROM browser_listing_cache
+         WHERE parent_hash NOT IN (SELECT parent_hash FROM browser_listing_meta)",
+        [],
+    )?;
+    tx.commit()
+}
+
+/// 读取某目录最近一次完整浏览器列表。无 meta 返回 None；空目录返回 Some(empty)。
+pub fn browser_listing(
+    conn: &Connection,
+    parent_hash: i64,
+) -> Result<Option<(i64, Vec<BrowserListingRow>)>> {
+    let taken_at = match conn
+        .query_row(
+            "SELECT taken_at FROM browser_listing_meta WHERE parent_hash=?1",
+            params![parent_hash],
+            |r| r.get::<_, i64>(0),
+        )
+        .ok()
+    {
+        Some(v) => v,
+        None => return Ok(None),
+    };
+
+    let mut stmt = conn.prepare(
+        "SELECT d.path, c.is_dir, c.size_bytes, c.file_count,
+                c.modified_secs, c.category
+         FROM browser_listing_cache c
+         JOIN path_dict d ON d.path_hash = c.child_hash
+         WHERE c.parent_hash=?1
+         ORDER BY d.path ASC",
+    )?;
+    let rows = stmt.query_map(params![parent_hash], |r| {
+        Ok(BrowserListingRow {
+            path: r.get(0)?,
+            is_dir: r.get::<_, i64>(1)? != 0,
+            size_bytes: r.get::<_, i64>(2)? as u64,
+            file_count: r.get::<_, i64>(3)? as u64,
+            modified_secs: r.get::<_, i64>(4)? as u64,
+            category: r.get::<_, i64>(5)? as u32,
+        })
+    })?;
+    Ok(Some((taken_at, rows.collect::<Result<Vec<_>>>()?)))
+}
+
+/// 全部已缓存父目录的 (hash, path)，用于删除后按路径关系失效。
+pub fn browser_cached_parents(conn: &Connection) -> Result<Vec<(i64, String)>> {
+    let mut stmt = conn.prepare(
+        "SELECT m.parent_hash, d.path
+         FROM browser_listing_meta m
+         JOIN path_dict d ON d.path_hash = m.parent_hash",
+    )?;
+    let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    rows.collect()
+}
+
+/// 删除指定父目录 hash 的浏览器缓存。
+pub fn delete_browser_listings(conn: &mut Connection, parent_hashes: &[i64]) -> Result<()> {
+    let tx = conn.transaction()?;
+    for hash in parent_hashes {
+        tx.execute(
+            "DELETE FROM browser_listing_cache WHERE parent_hash=?1",
+            params![hash],
+        )?;
+        tx.execute(
+            "DELETE FROM browser_listing_meta WHERE parent_hash=?1",
+            params![hash],
+        )?;
     }
     tx.commit()
 }

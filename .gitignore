@@ -12,3 +12,6 @@
 
 # macOS
 .DS_Store
+
+# Agent 本地学习日志（不入库）
+/.learnings/

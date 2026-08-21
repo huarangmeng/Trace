@@ -1,7 +1,7 @@
 import SwiftUI
 
 // 增长归因区：回答"最近 1 小时/24 小时/7 天，磁盘被谁占用最多"。
-// 数据来自历史快照（snapshot）：1 小时窗用实时重扫 vs 最接近点位，更长窗用两端差。
+// 首屏只读 SQLite 历史快照；后台补采完成后由通知触发缓存重查。
 
 struct GrowthSection: View {
     @ObservedObject var model: PanelModel
@@ -54,7 +54,7 @@ struct GrowthSection: View {
     @ViewBuilder
     private var content: some View {
         if model.analyzingGrowth && model.growth.isEmpty {
-            Text("分析中…（正在采集当前快照）")
+            Text("正在读取历史快照…")
                 .font(.caption).foregroundStyle(.secondary)
                 .frame(maxWidth: .infinity, alignment: .center)
                 .padding(.vertical, 10)

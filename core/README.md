@@ -21,10 +21,11 @@ generated/            # 生成的 Swift/C 胶水（BridgingHeader.h 手写、其
 ## 构建
 
 ```bash
-cargo build            # 编译 core + 触发 swift-bridge 代码生成到 generated/
+cargo build --release  # 编译 UI 使用的优化版 core + 触发 swift-bridge 代码生成
 ```
 
-产物：`target/debug/libtrace_core.a`（staticlib，供 Xcode/SwiftUI 链接）。
+产物：`target/release/libtrace_core.a`（staticlib，供 Xcode/SwiftUI 链接）。
+磁盘扫描是性能敏感紧循环，App 不链接未优化的 debug staticlib。
 
 ## M0 冒烟（验证 swift-bridge 打通，不依赖 Xcode）
 
@@ -64,7 +65,8 @@ OK: swift-bridge Rust<->Swift 打通
   `execute(source_id, confirm)` **路径由 rules 解析、不接受任意路径**（越权保护），dangerous 必须 confirm。单测 5 项（含确认门槛、越权拒绝）。
   实测预览：本机识别 9 个来源、合计 ~93GB 可回收（Gradle 63G/CocoaPods 25G，Android AVD 正确标 dangerous）。
 - ✅ M3 已暴露 FFI：`clean_preview() -> CleanPreview`（逐候选读 id/name/risk/explanation/bytes）、`clean_execute(source_id, confirm) -> 码`。
-- ✅ **M4 历史快照**（[snapshot/](src/snapshot)，SQLite/rusqlite bundled）：只存 `path_hash + size + timestamp`，不存文件内容。
+- ✅ **M4 历史快照**（[snapshot/](src/snapshot)，SQLite/rusqlite bundled）：
+  历史点位 + 磁盘浏览器最近完整列表缓存；只存元数据，不存文件内容。
   `record()` 对 rules 来源采集体积（复用 disk::scan）+ 保留策略（48h 前降采样为天级、90d 前删）；
   增长归因 `growth_since`（窗口两端差）与 `growth_recent_live`（实时重扫 vs 最接近点位，短窗更准）。
 - ✅ **定时采集决策**（决策收敛在 Rust）：`tick(reason)` 读"距上次采集时间 + 内存压力 + 触发来源"决定是否采集；
@@ -91,5 +93,5 @@ xcodegen generate     # 生成 Trace.xcodeproj
 open Trace.xcodeproj  # 或 xcodebuild -scheme Trace build
 ```
 
-构建时会自动 `cargo build`（预构建脚本），链接 `libtrace_core.a` 并编入生成的 Swift 胶水。
-
+构建时会自动 `cargo build --release`（预构建脚本），链接优化版
+`libtrace_core.a` 并编入生成的 Swift 胶水。

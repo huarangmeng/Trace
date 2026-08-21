@@ -21,6 +21,79 @@ enum EntrySelection {
     case full     // 自身或某祖先是选中根 → 整棵子树选中
 }
 
+/// 会话级、低内存有界的目录历史结果缓存。
+///
+/// 只缓存**完整扫描结果**，不缓存浅扫占位数据。返回概览再进入磁盘浏览器、
+/// 或在目录间来回切换时，都能立即显示上一次精确结果；后台刷新完成后再替换。
+@MainActor
+final class DiskListingCache {
+    static let shared = DiskListingCache()
+
+    private var values: [String: [DirEntryInfo]] = [:]
+    private var lru: [String] = []
+    private var totalEntries = 0
+    private let maxFolders = 12
+    private let maxEntries = 4096
+
+    private init() {}
+
+    func value(for path: String) -> [DirEntryInfo]? {
+        guard let value = values[path] else { return nil }
+        touch(path)
+        return value
+    }
+
+    func store(_ entries: [DirEntryInfo], for path: String) {
+        if let old = values[path] {
+            totalEntries -= old.count
+            values.removeValue(forKey: path)
+            lru.removeAll { $0 == path }
+        }
+
+        // 单个目录的直接条目已超过整个缓存预算时不驻留；当前页面仍正常展示，
+        // 离开后释放，避免一个异常宽目录永久推高常驻内存。
+        guard entries.count <= maxEntries else {
+            return
+        }
+        values[path] = entries
+        totalEntries += entries.count
+        touch(path)
+
+        // 至少保留刚写入的当前目录；其余按 LRU 驱逐。
+        while lru.count > 1 && (lru.count > maxFolders || totalEntries > maxEntries) {
+            let victim = lru.removeFirst()
+            if let removed = values.removeValue(forKey: victim) {
+                totalEntries -= removed.count
+            }
+        }
+    }
+
+    /// 删除会影响目标、目标后代及祖先目录的合计；这些历史项全部失效。
+    func invalidateAffected(by paths: [String]) {
+        let keys = Array(values.keys)
+        for key in keys where paths.contains(where: { related(key, $0) }) {
+            if let removed = values.removeValue(forKey: key) {
+                totalEntries -= removed.count
+            }
+            lru.removeAll { $0 == key }
+        }
+    }
+
+    private func touch(_ path: String) {
+        lru.removeAll { $0 == path }
+        lru.append(path)
+    }
+
+    private func related(_ a: String, _ b: String) -> Bool {
+        a == b || isAncestor(a, of: b) || isAncestor(b, of: a)
+    }
+
+    private func isAncestor(_ ancestor: String, of path: String) -> Bool {
+        let prefix = ancestor.hasSuffix("/") ? ancestor : ancestor + "/"
+        return path.hasPrefix(prefix)
+    }
+}
+
 /// 磁盘浏览器状态：当前目录 + 该层条目 + 排序 + 筛选 + 父子联动多选 + 删除。
 @MainActor
 final class DiskExplorerModel: ObservableObject {
@@ -39,6 +112,16 @@ final class DiskExplorerModel: ObservableObject {
     @Published var selectedRoots: Set<String> = []
     @Published var lastMessage: String? = nil
     @Published var deleting = false
+
+    /// 后台全量扫描是否仍在运行（浅扫列表已可交互）。
+    @Published private(set) var isSizing = false
+    /// 当前显示内容是否来自上一次完整扫描（后台正在刷新）。
+    @Published private(set) var showingCached = false
+    /// 进入某层的代次令牌：下钻/返回/刷新会自增，旧的后台补合计任务据此丢弃结果。
+    private var generation = 0
+    /// 当前唯一的后台全量扫描；进入新目录会先取消旧句柄，避免重叠抢盘。
+    private var activeScan: DiskScanJob?
+    private let cache = DiskListingCache.shared
 
     /// 起点默认用户主目录，可一路上溯到 /。
     init(root: String = NSHomeDirectory()) {
@@ -179,16 +262,94 @@ final class DiskExplorerModel: ObservableObject {
 
     // MARK: 导航
 
+    /// 进入某目录：**两阶段加载**。
+    /// 阶段 1：浅扫秒出本层（文件带精确大小，目录先显示"计算中"）；
+    /// 阶段 2：Rust 后台做一次可取消的全量扫描，完成后原子替换精确结果。
+    ///
+    /// 使用单次全量扫描而非逐子目录扫描，保证跨兄弟目录的 `(dev,inode)` 全局
+    /// 去重语义不变；句柄取消会真正停止 Rust walker，快速下钻不会叠加 I/O。
     func enter(_ target: String) {
+        activeScan?.cancel()
+        generation += 1
+        let gen = generation
         path = target
-        loading = true
-        entries = []
         lastMessage = nil
+        isSizing = true
+
+        // 缓存命中：保留上次完整结果，不闪空、不回退为 0 字节占位。
+        // 未命中：才走毫秒级浅扫作为首次首屏。
+        let cached = cache.value(for: target)
+        if let cached {
+            entries = Self.sorted(cached, key: sortKey, ascending: ascending)
+            loading = false
+            showingCached = true
+        } else {
+            entries = []
+            loading = true
+            showingCached = false
+        }
+
+        // 立即启动 Rust 后台扫描；句柄创建只负责 spawn，不阻塞 UI。
+        let scan = TraceCore.startDirScan(target)
+        activeScan = scan
+
         Task {
-            let list = await Self.fetchList(target)
-            if target == self.path {
-                self.entries = Self.sorted(list, key: self.sortKey, ascending: self.ascending)
+            var hasHistory = cached != nil
+
+            // 内存未命中时先读 SQLite 跨启动缓存；命中后仍保持完整旧数据，
+            // 不回退到浅扫的 0 字节目录占位。
+            if !hasHistory {
+                let persisted = await Self.fetchPersisted(target)
+                guard gen == self.generation else {
+                    scan.cancel()
+                    return
+                }
+                if let persisted {
+                    self.cache.store(persisted, for: target)
+                    self.entries = Self.sorted(
+                        persisted,
+                        key: self.sortKey,
+                        ascending: self.ascending
+                    )
+                    self.loading = false
+                    self.showingCached = true
+                    hasHistory = true
+                }
+            }
+
+            // 从未有过完整历史时才浅扫，保证第一次使用也能毫秒级出列表。
+            if !hasHistory {
+                let shallow = await Self.fetchShallow(target)
+                guard gen == self.generation else {
+                    scan.cancel()
+                    return
+                }
+                self.entries = Self.sorted(shallow, key: self.sortKey, ascending: self.ascending)
                 self.loading = false
+            }
+
+            // 阶段 2：轮询 Rust 句柄。扫描在线程内运行，轮询本身极轻。
+            while !scan.isDone {
+                if gen != self.generation {
+                    scan.cancel()
+                    return
+                }
+                try? await Task.sleep(for: .milliseconds(100))
+            }
+            guard gen == self.generation else {
+                scan.cancel()
+                return
+            }
+            // 只有完整结果已经发布时才更新缓存/UI；取消任务永不污染历史缓存。
+            if scan.hasResult {
+                let full = scan.result()
+                self.cache.store(full, for: target)
+                self.entries = Self.sorted(full, key: self.sortKey, ascending: self.ascending)
+            }
+            self.isSizing = false
+            self.showingCached = false
+            if self.activeScan === scan {
+                self.activeScan = nil
             }
         }
     }
@@ -209,13 +370,19 @@ final class DiskExplorerModel: ObservableObject {
     func deleteSelected(confirm: Bool) {
         let targets = Array(selectedRoots)
         guard !targets.isEmpty else { return }
+        activeScan?.cancel()
+        activeScan = nil
+        generation += 1
+        isSizing = false
+        showingCached = false
         deleting = true
+        let currentPath = path
         Task {
             let summary = await Self.runDelete(targets, confirm: confirm)
-            let list = await Self.fetchList(self.path)
-            self.entries = Self.sorted(list, key: self.sortKey, ascending: self.ascending)
+            self.cache.invalidateAffected(by: targets + [currentPath])
             self.selectedRoots = []
             self.deleting = false
+            self.enter(currentPath)
             self.lastMessage = summary
         }
     }
@@ -238,13 +405,19 @@ final class DiskExplorerModel: ObservableObject {
         let base: [DirEntryInfo]
         switch key {
         case .size:
-            base = list.sorted { $0.bytes > $1.bytes }
+            base = list.sorted {
+                if $0.sizeComputed != $1.sizeComputed { return !$0.sizeComputed }
+                return $0.bytes > $1.bytes
+            }
         case .modified:
             base = list.sorted { $0.modifiedSecs > $1.modifiedSecs }
         case .name:
             base = list.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
         case .count:
-            base = list.sorted { $0.fileCount > $1.fileCount }
+            base = list.sorted {
+                if $0.sizeComputed != $1.sizeComputed { return !$0.sizeComputed }
+                return $0.fileCount > $1.fileCount
+            }
         }
         let defaultAscending = (key == .name)
         return ascending == defaultAscending ? base : base.reversed()
@@ -252,8 +425,12 @@ final class DiskExplorerModel: ObservableObject {
 
     // MARK: 后台纯函数
 
-    private static func fetchList(_ path: String) async -> [DirEntryInfo] {
-        await Task.detached(priority: .userInitiated) { TraceCore.listDir(path) }.value
+    private static func fetchPersisted(_ path: String) async -> [DirEntryInfo]? {
+        await Task.detached(priority: .userInitiated) { TraceCore.cachedDir(path) }.value
+    }
+
+    private static func fetchShallow(_ path: String) async -> [DirEntryInfo] {
+        await Task.detached(priority: .userInitiated) { TraceCore.listDirShallow(path) }.value
     }
 
     private static func runDelete(_ paths: [String], confirm: Bool) async -> String {
@@ -366,7 +543,13 @@ struct DiskExplorerView: View {
 
             Spacer(minLength: 4)
 
-            if !model.visibleEntries.isEmpty {
+            if model.isSizing {
+                ProgressView()
+                    .controlSize(.mini)
+                Text(model.showingCached ? "更新中" : "统计中")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else if !model.visibleEntries.isEmpty {
                 Text(humanBytes(model.levelTotal))
                     .font(.caption).foregroundStyle(.secondary)
             }
@@ -619,11 +802,23 @@ struct DiskEntryRow: View {
                     }
 
                     VStack(alignment: .trailing, spacing: 3) {
-                        Text(humanBytes(entry.bytes))
-                            .font(.system(.subheadline, design: .rounded).weight(.semibold))
-                            .monospacedDigit()
-                        Text(entry.isDir ? "\(entry.fileCount) 项" : relativeTime(entry.modifiedSecs))
-                            .font(.caption2).foregroundStyle(.secondary)
+                        if entry.isDir && !entry.sizeComputed {
+                            HStack(spacing: 4) {
+                                ProgressView().controlSize(.mini)
+                                Text("计算中")
+                            }
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            Text("—")
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
+                        } else {
+                            Text(humanBytes(entry.bytes))
+                                .font(.system(.subheadline, design: .rounded).weight(.semibold))
+                                .monospacedDigit()
+                            Text(entry.isDir ? "\(entry.fileCount) 项" : relativeTime(entry.modifiedSecs))
+                                .font(.caption2).foregroundStyle(.secondary)
+                        }
                     }
                     .frame(width: 84, alignment: .trailing)
 

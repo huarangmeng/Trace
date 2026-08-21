@@ -6,15 +6,18 @@
 //
 // 注意：swift-bridge-build 会解析本文件，桥接文件内避免使用 `//!` 文档注释。
 
-use crate::disk::{
-    child_dir_names, find_duplicates, find_large_files, list_dir, scan, volume_usage, DirEntry,
-    DuplicateGroup, FlatTree, LargeFile, ScanConfig, ScanStats,
-};
 use crate::cleaner::{self, assess, delete_path, CleanPlan, DeleteAssessment};
+use crate::disk::{
+    child_dir_names, find_duplicates, find_large_files, list_dir, list_dir_cancellable,
+    list_dir_shallow, scan, volume_usage, DirEntry, DuplicateGroup, FlatTree, LargeFile,
+    ScanConfig, ScanStats,
+};
 use crate::health_number;
 use crate::memory::MemoryOverview;
 use crate::process::ProcessTree;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 #[swift_bridge::bridge]
 mod ffi {
@@ -74,6 +77,12 @@ mod ffi {
         type DirListing;
 
         fn disk_list_dir(path: &str) -> DirListing;
+        // SQLite 中最近一次完整结果（跨启动首屏）；无缓存时 listing_found=false。
+        fn disk_list_cached(path: &str) -> DirListing;
+        // 「浅扫」：只列一层，秒出。文件项含精确占用，目录项占用为 0（未算）。
+        fn disk_list_shallow(path: &str) -> DirListing;
+        fn listing_found(&self) -> bool;
+        fn listing_taken_at(&self) -> u64;
         fn entry_count(&self) -> u32;
         fn entry_name(&self, i: u32) -> String;
         fn entry_path(&self, i: u32) -> String;
@@ -86,6 +95,25 @@ mod ffi {
         fn entry_category(&self, i: u32) -> u32;
         // 当前层所有条目占用合计（供 UI 计算占比条）。
         fn entry_total_bytes(&self) -> u64;
+    }
+
+    // 可取消的后台全量列举：浅扫首屏之后启动，完成时一次性交付精确目录合计。
+    // 句柄释放也会触发取消，避免快速下钻时旧扫描继续抢盘。
+    extern "Rust" {
+        type DirScanHandle;
+
+        fn disk_list_start(path: &str) -> DirScanHandle;
+        fn scan_done(&self) -> bool;
+        fn scan_has_result(&self) -> bool;
+        fn scan_cancel(&self);
+        fn scan_entry_count(&self) -> u32;
+        fn scan_entry_name(&self, i: u32) -> String;
+        fn scan_entry_path(&self, i: u32) -> String;
+        fn scan_entry_is_dir(&self, i: u32) -> bool;
+        fn scan_entry_bytes(&self, i: u32) -> u64;
+        fn scan_entry_file_count(&self, i: u32) -> u64;
+        fn scan_entry_modified(&self, i: u32) -> u64;
+        fn scan_entry_category(&self, i: u32) -> u32;
     }
 
     // 直接子目录名（opaque，廉价）：只 read_dir 一层，不扫子树、不算体积。
@@ -348,9 +376,17 @@ fn disk_capacity(path: &str) -> ffi::DiskCapacity {
 
 pub struct DirListing {
     entries: Vec<DirEntry>,
+    found: bool,
+    taken_at: u64,
 }
 
 impl DirListing {
+    fn listing_found(&self) -> bool {
+        self.found
+    }
+    fn listing_taken_at(&self) -> u64 {
+        self.taken_at
+    }
     fn entry_count(&self) -> u32 {
         self.entries.len() as u32
     }
@@ -368,16 +404,28 @@ impl DirListing {
             .unwrap_or_default()
     }
     fn entry_is_dir(&self, i: u32) -> bool {
-        self.entries.get(i as usize).map(|e| e.is_dir).unwrap_or(false)
+        self.entries
+            .get(i as usize)
+            .map(|e| e.is_dir)
+            .unwrap_or(false)
     }
     fn entry_bytes(&self, i: u32) -> u64 {
-        self.entries.get(i as usize).map(|e| e.size_bytes).unwrap_or(0)
+        self.entries
+            .get(i as usize)
+            .map(|e| e.size_bytes)
+            .unwrap_or(0)
     }
     fn entry_file_count(&self, i: u32) -> u64 {
-        self.entries.get(i as usize).map(|e| e.file_count).unwrap_or(0)
+        self.entries
+            .get(i as usize)
+            .map(|e| e.file_count)
+            .unwrap_or(0)
     }
     fn entry_modified(&self, i: u32) -> u64 {
-        self.entries.get(i as usize).map(|e| e.modified_secs).unwrap_or(0)
+        self.entries
+            .get(i as usize)
+            .map(|e| e.modified_secs)
+            .unwrap_or(0)
     }
     fn entry_category(&self, i: u32) -> u32 {
         self.entries
@@ -392,7 +440,150 @@ impl DirListing {
 
 fn disk_list_dir(path: &str) -> DirListing {
     let entries = list_dir(&PathBuf::from(path));
-    DirListing { entries }
+    DirListing {
+        entries,
+        found: true,
+        taken_at: 0,
+    }
+}
+
+fn disk_list_cached(path: &str) -> DirListing {
+    match crate::snapshot::cached_browser_listing(&PathBuf::from(path)) {
+        Some((entries, taken_at)) => DirListing {
+            entries,
+            found: true,
+            taken_at: taken_at.max(0) as u64,
+        },
+        None => DirListing {
+            entries: Vec::new(),
+            found: false,
+            taken_at: 0,
+        },
+    }
+}
+
+fn disk_list_shallow(path: &str) -> DirListing {
+    let entries = list_dir_shallow(&PathBuf::from(path));
+    DirListing {
+        entries,
+        found: true,
+        taken_at: 0,
+    }
+}
+
+// ---- 磁盘浏览器：可取消后台全量列举 ----
+
+struct DirScanState {
+    entries: Mutex<Option<Vec<DirEntry>>>,
+    done: AtomicBool,
+    cancel: Arc<AtomicBool>,
+}
+
+pub struct DirScanHandle {
+    state: Arc<DirScanState>,
+}
+
+impl DirScanHandle {
+    fn scan_done(&self) -> bool {
+        self.state.done.load(Ordering::Acquire)
+    }
+
+    fn scan_has_result(&self) -> bool {
+        self.state
+            .entries
+            .lock()
+            .map(|entries| entries.is_some())
+            .unwrap_or(false)
+    }
+
+    fn scan_cancel(&self) {
+        self.state.cancel.store(true, Ordering::Release);
+    }
+
+    fn scan_entry_count(&self) -> u32 {
+        self.state
+            .entries
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|entries| entries.len() as u32))
+            .unwrap_or(0)
+    }
+
+    fn with_entry<T>(&self, i: u32, default: T, read: impl FnOnce(&DirEntry) -> T) -> T {
+        self.state
+            .entries
+            .lock()
+            .ok()
+            .and_then(|g| {
+                g.as_ref()
+                    .and_then(|entries| entries.get(i as usize).map(read))
+            })
+            .unwrap_or(default)
+    }
+
+    fn scan_entry_name(&self, i: u32) -> String {
+        self.with_entry(i, String::new(), |e| {
+            e.path
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        })
+    }
+
+    fn scan_entry_path(&self, i: u32) -> String {
+        self.with_entry(i, String::new(), |e| e.path.to_string_lossy().into_owned())
+    }
+
+    fn scan_entry_is_dir(&self, i: u32) -> bool {
+        self.with_entry(i, false, |e| e.is_dir)
+    }
+
+    fn scan_entry_bytes(&self, i: u32) -> u64 {
+        self.with_entry(i, 0, |e| e.size_bytes)
+    }
+
+    fn scan_entry_file_count(&self, i: u32) -> u64 {
+        self.with_entry(i, 0, |e| e.file_count)
+    }
+
+    fn scan_entry_modified(&self, i: u32) -> u64 {
+        self.with_entry(i, 0, |e| e.modified_secs)
+    }
+
+    fn scan_entry_category(&self, i: u32) -> u32 {
+        self.with_entry(i, 0, |e| e.category.code())
+    }
+}
+
+impl Drop for DirScanHandle {
+    fn drop(&mut self) {
+        self.scan_cancel();
+    }
+}
+
+fn disk_list_start(path: &str) -> DirScanHandle {
+    let cancel = Arc::new(AtomicBool::new(false));
+    let state = Arc::new(DirScanState {
+        entries: Mutex::new(None),
+        done: AtomicBool::new(false),
+        cancel: Arc::clone(&cancel),
+    });
+    let worker_state = Arc::clone(&state);
+    let path = PathBuf::from(path);
+
+    std::thread::spawn(move || {
+        let result = list_dir_cancellable(&path, cancel);
+        if let Some(entries) = result {
+            // 先原子持久化，再发布完成结果：下次启动可直接命中同一份完整数据。
+            let _ = crate::snapshot::store_browser_listing(&path, &entries);
+            if let Ok(mut slot) = worker_state.entries.lock() {
+                *slot = Some(entries);
+            }
+        }
+        worker_state.done.store(true, Ordering::Release);
+    });
+
+    DirScanHandle { state }
 }
 
 // ---- 磁盘浏览器：直接子目录名（父子选择联动用） ----
@@ -444,7 +635,12 @@ fn disk_assess(path: &str) -> DiskAssessment {
 }
 
 fn disk_delete(path: &str, confirm: bool) -> u32 {
-    delete_path(&PathBuf::from(path), confirm).code()
+    let path = PathBuf::from(path);
+    let outcome = delete_path(&path, confirm);
+    if outcome == crate::cleaner::DeleteOutcome::Deleted {
+        crate::snapshot::invalidate_browser_cache_related(&path);
+    }
+    outcome.code()
 }
 
 // ---- 大文件 ----
@@ -464,7 +660,10 @@ impl LargeFilesResult {
             .unwrap_or_default()
     }
     fn bytes(&self, index: u32) -> u64 {
-        self.files.get(index as usize).map(|f| f.size_bytes).unwrap_or(0)
+        self.files
+            .get(index as usize)
+            .map(|f| f.size_bytes)
+            .unwrap_or(0)
     }
 }
 
@@ -485,7 +684,10 @@ impl DuplicatesResult {
         self.groups.len() as u32
     }
     fn group_size(&self, group: u32) -> u64 {
-        self.groups.get(group as usize).map(|g| g.size_bytes).unwrap_or(0)
+        self.groups
+            .get(group as usize)
+            .map(|g| g.size_bytes)
+            .unwrap_or(0)
     }
     fn group_reclaimable(&self, group: u32) -> u64 {
         self.groups
@@ -742,10 +944,16 @@ impl GrowthReport {
             .unwrap_or_default()
     }
     fn entry_old(&self, i: u32) -> u64 {
-        self.entries.get(i as usize).map(|e| e.old_size).unwrap_or(0)
+        self.entries
+            .get(i as usize)
+            .map(|e| e.old_size)
+            .unwrap_or(0)
     }
     fn entry_new(&self, i: u32) -> u64 {
-        self.entries.get(i as usize).map(|e| e.new_size).unwrap_or(0)
+        self.entries
+            .get(i as usize)
+            .map(|e| e.new_size)
+            .unwrap_or(0)
     }
     fn entry_delta(&self, i: u32) -> i64 {
         self.entries.get(i as usize).map(|e| e.delta()).unwrap_or(0)

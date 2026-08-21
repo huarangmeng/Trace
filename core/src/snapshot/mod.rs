@@ -1,4 +1,5 @@
-//! 历史快照（SQLite）。只记录 `path hash + size + timestamp`，不记录文件内容。
+//! 历史快照 + 磁盘浏览器跨启动缓存（SQLite）。只记录路径映射、体积、mtime、
+//! 类型、时间戳等元数据，不记录文件内容。
 //!
 //! 采集策略（见 docs/technical-design.md §4.6，已锁定）：
 //! 每小时基线 + FSEvents 突发补采 + 唤醒/启动补采 + 手动采集。
@@ -21,7 +22,7 @@ mod tests;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::disk::{scan, ScanConfig};
+use crate::disk::{scan, Category, DirEntry, ScanConfig};
 use crate::memory::{MemoryOverview, Pressure};
 
 /// 关注目录集合的一项：展示名 + 绝对路径。
@@ -185,6 +186,105 @@ pub fn cached_size(db: &Path, path: &Path) -> Option<(u64, i64)> {
     let conn = store::open(db).ok()?;
     let row = store::latest(&conn, hash_path(path)).ok()??;
     Some((row.size_bytes, row.taken_at))
+}
+
+// ===== 磁盘浏览器跨启动缓存 =====
+
+/// 最多持久化的父目录数与单层条目数。两者共同约束 SQLite 与首屏读取成本。
+const BROWSER_CACHE_MAX_PARENTS: usize = 32;
+const BROWSER_CACHE_MAX_ENTRIES: usize = 4096;
+
+/// 把一次**完整**目录列举原子写入默认 SQLite。只存元数据，不存文件内容。
+/// 取消/不完整扫描不得调用本函数。
+pub fn store_browser_listing(parent: &Path, entries: &[DirEntry]) -> bool {
+    let db = match default_db_path() {
+        Some(p) => p,
+        None => return false,
+    };
+    let mut conn = match store::open(&db) {
+        Ok(c) => c,
+        Err(_) => return false,
+    };
+    let parent_hash = hash_path(parent);
+
+    // 异常宽目录不持久化，确保重启首屏读取与 SQLite 大小有硬上限。
+    if entries.len() > BROWSER_CACHE_MAX_ENTRIES {
+        let _ = store::delete_browser_listings(&mut conn, &[parent_hash]);
+        return false;
+    }
+
+    let rows: Vec<(i64, store::BrowserListingRow)> = entries
+        .iter()
+        .map(|entry| {
+            (
+                hash_path(&entry.path),
+                store::BrowserListingRow {
+                    path: entry.path.to_string_lossy().into_owned(),
+                    is_dir: entry.is_dir,
+                    size_bytes: entry.size_bytes,
+                    file_count: entry.file_count,
+                    modified_secs: entry.modified_secs,
+                    category: entry.category.code(),
+                },
+            )
+        })
+        .collect();
+    store::replace_browser_listing(
+        &mut conn,
+        parent_hash,
+        &parent.to_string_lossy(),
+        now_secs(),
+        &rows,
+        BROWSER_CACHE_MAX_PARENTS,
+    )
+    .is_ok()
+}
+
+/// 从默认 SQLite 读取某目录最近一次完整列举；支持空目录缓存。
+pub fn cached_browser_listing(parent: &Path) -> Option<(Vec<DirEntry>, i64)> {
+    let db = default_db_path()?;
+    let conn = store::open(&db).ok()?;
+    let (taken_at, rows) = store::browser_listing(&conn, hash_path(parent)).ok()??;
+    let entries = rows
+        .into_iter()
+        .map(|row| DirEntry {
+            path: PathBuf::from(row.path),
+            is_dir: row.is_dir,
+            size_bytes: row.size_bytes,
+            file_count: row.file_count,
+            modified_secs: row.modified_secs,
+            category: Category::from_code(row.category),
+        })
+        .collect();
+    Some((entries, taken_at))
+}
+
+/// 删除后失效与目标相关的浏览器缓存：目标自身、后代及祖先目录合计都会变化。
+pub fn invalidate_browser_cache_related(path: &Path) {
+    let db = match default_db_path() {
+        Some(p) => p,
+        None => return,
+    };
+    let mut conn = match store::open(&db) {
+        Ok(c) => c,
+        Err(_) => return,
+    };
+    let parents = match store::browser_cached_parents(&conn) {
+        Ok(v) => v,
+        Err(_) => return,
+    };
+    let hashes: Vec<i64> = parents
+        .into_iter()
+        .filter_map(|(hash, cached)| {
+            let cached = PathBuf::from(cached);
+            if cached == path || cached.starts_with(path) || path.starts_with(&cached) {
+                Some(hash)
+            } else {
+                None
+            }
+        })
+        .collect();
+    let _ = store::delete_browser_listings(&mut conn, &hashes);
 }
 
 /// 关注目录集合 = rules 已注册来源里、本机存在的那些。

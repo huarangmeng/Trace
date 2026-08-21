@@ -2,14 +2,17 @@
 //!
 //! 用临时目录构造真实文件系统结构，覆盖低内存硬指标之外的**功能正确性**。
 
+use super::walk::{walk_parallel_cancellable, WalkEvent};
 use super::{
-    child_dir_names, classify, find_duplicates, find_large_files, list_dir, scan, Category,
-    DeltaKind, DirIndex, FlatTree, ScanConfig,
+    child_dir_names, classify, find_duplicates, find_large_files, list_dir, list_dir_shallow, scan,
+    Category, DeltaKind, DirIndex, FlatTree, ScanConfig,
 };
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 /// 在系统临时目录下建一个唯一的测试根目录。
 fn temp_root(tag: &str) -> PathBuf {
@@ -104,7 +107,10 @@ fn builds_dir_tree_sorted_by_size() {
     assert_eq!(tree.children.len(), 2, "应有 big/ 和 small/ 两个子目录");
     // 默认按体积降序：big 在前。
     assert!(tree.children[0].path.ends_with("big"));
-    assert_eq!(tree.children[0].size_bytes, on_disk(&root.join("big/x.bin")));
+    assert_eq!(
+        tree.children[0].size_bytes,
+        on_disk(&root.join("big/x.bin"))
+    );
     assert!(tree.children[1].path.ends_with("small"));
 
     fs::remove_dir_all(&root).ok();
@@ -128,7 +134,10 @@ fn respects_max_depth_but_still_sums() {
     assert_eq!(tree.children.len(), 1);
     assert!(tree.children[0].path.ends_with("l1"));
     assert_eq!(tree.children[0].size_bytes, expected);
-    assert!(tree.children[0].children.is_empty(), "超过 max_depth 不应再建子节点");
+    assert!(
+        tree.children[0].children.is_empty(),
+        "超过 max_depth 不应再建子节点"
+    );
 
     fs::remove_dir_all(&root).ok();
 }
@@ -238,7 +247,11 @@ fn duplicates_detected_and_confirmed() {
     assert_eq!(groups.len(), 1, "应识别出唯一一组重复");
     assert_eq!(groups[0].paths.len(), 2);
     assert_eq!(groups[0].size_bytes, 4096);
-    assert_eq!(groups[0].reclaimable_bytes(), 4096, "两份留一份，可回收一份");
+    assert_eq!(
+        groups[0].reclaimable_bytes(),
+        4096,
+        "两份留一份，可回收一份"
+    );
 
     fs::remove_dir_all(&root).ok();
 }
@@ -280,7 +293,10 @@ fn lists_dir_entries_with_sizes_sorted() {
     assert_eq!(big.file_count, 2, "big 子树含 2 个文件");
 
     // small.bin 是文件，体积为自身磁盘占用。
-    let small = entries.iter().find(|e| e.path.ends_with("small.bin")).unwrap();
+    let small = entries
+        .iter()
+        .find(|e| e.path.ends_with("small.bin"))
+        .unwrap();
     assert!(!small.is_dir);
     assert_eq!(small.size_bytes, on_disk(&root.join("small.bin")));
     assert_eq!(small.file_count, 1);
@@ -313,11 +329,20 @@ fn list_dir_dedups_hardlinks_in_subtree() {
 #[test]
 fn classify_by_name_and_extension() {
     // 目录名标记。
-    assert_eq!(classify(Path::new("/x/node_modules"), true), Category::Build);
-    assert_eq!(classify(Path::new("/x/Library/Caches"), true), Category::Cache);
+    assert_eq!(
+        classify(Path::new("/x/node_modules"), true),
+        Category::Build
+    );
+    assert_eq!(
+        classify(Path::new("/x/Library/Caches"), true),
+        Category::Cache
+    );
     assert_eq!(classify(Path::new("/x/logs"), true), Category::Log);
     // 路径中含 /caches/ 的文件也归缓存。
-    assert_eq!(classify(Path::new("/x/Caches/blob.bin"), false), Category::Cache);
+    assert_eq!(
+        classify(Path::new("/x/Caches/blob.bin"), false),
+        Category::Cache
+    );
     // 扩展名。
     assert_eq!(classify(Path::new("/x/a.mp4"), false), Category::Media);
     assert_eq!(classify(Path::new("/x/a.pdf"), false), Category::Document);
@@ -336,13 +361,73 @@ fn list_dir_fills_category() {
     fs::create_dir_all(root.join("node_modules")).unwrap();
 
     let entries = list_dir(&root);
-    let mp4 = entries.iter().find(|e| e.path.ends_with("movie.mp4")).unwrap();
-    let md = entries.iter().find(|e| e.path.ends_with("notes.md")).unwrap();
-    let nm = entries.iter().find(|e| e.path.ends_with("node_modules")).unwrap();
+    let mp4 = entries
+        .iter()
+        .find(|e| e.path.ends_with("movie.mp4"))
+        .unwrap();
+    let md = entries
+        .iter()
+        .find(|e| e.path.ends_with("notes.md"))
+        .unwrap();
+    let nm = entries
+        .iter()
+        .find(|e| e.path.ends_with("node_modules"))
+        .unwrap();
     assert_eq!(mp4.category, Category::Media);
     assert_eq!(md.category, Category::Document);
     assert_eq!(nm.category, Category::Build);
 
+    fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn shallow_list_returns_immediately_without_descending() {
+    let root = temp_root("shallow");
+    write_file(&root.join("direct.bin"), 2000);
+    write_file(&root.join("nested/deep.bin"), 8000);
+
+    let entries = list_dir_shallow(&root);
+    assert_eq!(entries.len(), 2);
+
+    let direct = entries
+        .iter()
+        .find(|e| e.path.ends_with("direct.bin"))
+        .unwrap();
+    assert!(!direct.is_dir);
+    assert_eq!(direct.size_bytes, on_disk(&root.join("direct.bin")));
+    assert_eq!(direct.file_count, 1);
+
+    let nested = entries.iter().find(|e| e.path.ends_with("nested")).unwrap();
+    assert!(nested.is_dir);
+    assert_eq!(nested.size_bytes, 0, "浅扫不应遍历目录子树");
+    assert_eq!(nested.file_count, 0);
+
+    fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn cancellable_walker_stops_before_full_tree() {
+    let root = temp_root("cancel");
+    for i in 0..50 {
+        write_file(&root.join(format!("d/f{i}.bin")), 100);
+    }
+
+    let mut cfg = ScanConfig::new(&root);
+    cfg.threads = 1;
+    cfg.channel_capacity = 1;
+    let cancel = Arc::new(AtomicBool::new(false));
+    let signal = Arc::clone(&cancel);
+    let mut files = 0u64;
+
+    let cancelled = walk_parallel_cancellable(&cfg, cancel, |event| {
+        if matches!(event, WalkEvent::File { .. }) {
+            files += 1;
+            signal.store(true, Ordering::Release);
+        }
+    });
+
+    assert!(cancelled);
+    assert!(files < 50, "取消后不应继续遍历完整目录树");
     fs::remove_dir_all(&root).ok();
 }
 
@@ -352,7 +437,7 @@ fn child_dir_names_lists_only_subdirs() {
     fs::create_dir_all(root.join("alpha")).unwrap();
     fs::create_dir_all(root.join("beta")).unwrap();
     write_file(&root.join("file.txt"), 10); // 文件不应出现
-    // 符号链接目录不跟随（与列举口径一致）。
+                                            // 符号链接目录不跟随（与列举口径一致）。
     let _ = std::os::unix::fs::symlink(root.join("alpha"), root.join("link"));
 
     let names = child_dir_names(&root);
@@ -377,11 +462,17 @@ fn index_diff_reports_growth() {
     let deltas = idx_new.diff(&idx_old);
 
     // a/ 应报告 Grew，b/ 应报告 Added。
-    let a = deltas.iter().find(|d| d.path.ends_with("a")).expect("a 应有变化");
+    let a = deltas
+        .iter()
+        .find(|d| d.path.ends_with("a"))
+        .expect("a 应有变化");
     assert_eq!(a.kind, DeltaKind::Grew);
     assert!(a.new_size > a.old_size);
 
-    let b = deltas.iter().find(|d| d.path.ends_with("b")).expect("b 应为新增");
+    let b = deltas
+        .iter()
+        .find(|d| d.path.ends_with("b"))
+        .expect("b 应为新增");
     assert_eq!(b.kind, DeltaKind::Added);
     assert_eq!(b.old_size, 0);
 
