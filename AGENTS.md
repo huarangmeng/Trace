@@ -52,12 +52,16 @@ Trace/
 │   ├── process/          # 进程分析：libproc 进程树 + 分类
 │   ├── cleaner/          # 清理引擎：preview + execute（路径由 rules 解析）
 │   ├── rules/            # 风险规则：来源注册表 + safe/review/dangerous（★ 最关键）
+│   ├── snapshot/         # 历史快照 SQLite + 定时采集决策（tick/decide 在 Rust 侧）
 │   └── ffi/              # swift-bridge 桥接层（每个 opaque 类型独立 extern 块）
 ├── ui/                   # SwiftUI 菜单栏 App（MenuBarExtra + LSUIElement，只展示）
-│   ├── TraceApp.swift    #   入口（菜单栏图标 + 面板）
+│   ├── TraceApp.swift    #   入口（菜单栏图标 + 面板 + 装配采集调度器）
 │   ├── FFIBridge.swift   #   FFI 门面（取数 + 类型转换）
-│   ├── PanelView.swift   #   弹出面板（三数字概览）
+│   ├── PanelView.swift   #   弹出面板 + 共享状态（三数字概览）
+│   ├── GrowthView.swift  #   增长归因"谁占的"（时间窗 1h/24h/7d）
 │   ├── CleanupView.swift #   清理卡片（风险色标 + 解释 + 确认）
+│   ├── SnapshotScheduler.swift #   采集调度触发器（心跳/启动/唤醒/突发，只敲不决策）
+│   ├── BurstWatcher.swift #   FSEvents 突发监听（去抖后敲 tick(burst)，是否采集由 Rust 决策）
 │   └── project.yml       #   XcodeGen 工程定义（不入库 .xcodeproj）
 └── AGENTS.md             # 本文件
 ```
@@ -145,6 +149,8 @@ bash scripts/smoke.sh  # 端到端验证 swift-bridge 打通（应输出 health_
 | 进程树不准 / Daemon 识别错 | `process/tree` 与 `process/classification` |
 | 清理误删或提示不清 | `rules` 的分级与解释文案，以及 `cleaner` 是否绕过了 rules |
 | "过去 N 天增长"数据缺失 | SQLite 快照写入任务是否在跑，快照粒度是否够 |
+| 快照没在定时采集 / 采太频繁 | 决策在 `snapshot::tick`/`decide`（间隔·压力·来源），触发在 `ui/SnapshotScheduler`（心跳/唤醒/启动）+ `ui/BurstWatcher`（FSEvents 突发）；别把决策搬去 Swift |
+| 突发补采不触发 / 边构建边狂扫 | `BurstWatcher` 是否拿到 `snapshot_watch_paths()`（FSEvents 需完全磁盘访问权限）；节流看 `BURST_MIN_INTERVAL_SECS`(10min) + 去抖窗口 |
 
 **排查原则（与本项目一致）**：坚持深度根因分析（RCA），逻辑收敛在 Rust Core 侧，不在 UI 或调用处打临时补丁绕过问题。
 

@@ -146,10 +146,11 @@ CREATE TABLE path_dict (
 采集策略（**每小时基线 + 事件补采 + 手动**）：
 
 - **每小时基线**：定时对**关注目录集合**（开发者缓存目录）采样。只扫这批目录 + 走增量索引，成本很低。
-- **FSEvents 突发补采**：用 macOS FSEvents 监听关注目录子树，短时间大幅变化时**额外补拍一张**，抓住"14:10 涨 60GB、14:40 又清掉"这类整点采样会漏掉的突发。
+- **FSEvents 突发补采**：用 macOS FSEvents 监听关注目录子树，短时间大幅变化时**额外补拍一张**，抓住"14:10 涨 60GB、14:40 又清掉"这类整点采样会漏掉的突发。**已实现**：Swift 侧 `BurstWatcher`（`FSEventStreamCreate` + `FSEventStreamSetDispatchQueue` 挂后台队列，只订阅 `snapshot_watch_paths()` 那批目录）去抖后敲 `tick(4=burst)`；**是否采集仍由 Rust 决策**，突发用更短的最小间隔（`BURST_MIN_INTERVAL_SECS`=10min）而非基线 1h，既灵敏又不会"边构建边猛扫"。三重护栏：FSEvents latency（OS 合并）→ BurstWatcher 去抖 → Rust 10min 节流。
 - **唤醒 / 启动补采**：macOS 定时器在系统休眠期间不触发，故在**唤醒和 App 启动时各补一张**，补齐休眠空档。
 - **手动采集**：用户可随时"立即采集一次"（如构建前后各拍一张对比）。
-- **调度机制**：用 macOS 友好、可合并、省电、能感知休眠的定时机制，**不要**裸线程 `sleep` 轮询（费电且休眠时形同虚设）。
+- **调度机制**：用 macOS 友好、可合并、省电、能感知休眠的定时机制，**不要**裸线程 `sleep` 轮询（费电且休眠时形同虚设）。**已实现**：Swift 侧 `SnapshotScheduler` 用 `NSBackgroundActivityScheduler`（省电、可被系统合并、`.background` QoS）跑心跳，`NSWorkspace.didWakeNotification` 监听唤醒，`BurstWatcher` 监听 FSEvents 突发，App 启动补采一次；Swift 只负责"何时敲一下"，**"是否真的该采集"的决策全在 Rust `snapshot::tick`**（读距上次采集时间 + 内存压力 + 触发来源），契合"逻辑收敛在工具侧"。心跳唤起频率（约 30min）与"是否到点（约 1h）"解耦：前者是唤起，后者由 Rust 用 `taken_at` 精确判断。
+  - **决策规则**（`snapshot::decide`，纯函数、穷举单测）：距上次不足间隔 → 跳过（手动豁免）；内存压力**紧急** → 跳过（手动/启动豁免，用户意图或首采优先）；否则采集。间隔按来源选取（突发 10min / 其余 1h，见 `TickReason::min_interval_secs`）。触发来源：0心跳/1启动/2唤醒/3手动/4突发。
 
 采集期铁律（**采集绝不能拖慢用户机器**）：
 
@@ -205,6 +206,11 @@ clean_execute(source_id, confirm) -> u32   // 0删除/1未知/2不存在/3需确
 
 // M4 历史快照
 snapshot_record() -> u32                  // 对 rules 来源采集一次快照（写库）
+snapshot_tick(reason) -> TickResult       // 调度心跳：是否采集由 Rust 决策（决策收敛在工具侧）
+                                          // reason:0心跳/1启动/2唤醒/3手动/4突发(FSEvents)
+                                          // .did_record / .recorded / .skip_reason(0未跳过/1间隔未到/2内存压力)
+snapshot_watch_paths() -> WatchPaths      // 关注目录（=采集来源）路径，供 Swift FSEvents 精确订阅
+  .watch_count() / .watch_path(i)
 snapshot_growth(window_secs) -> GrowthReport        // 窗口两端差
 snapshot_growth_recent(window_secs) -> GrowthReport // 实时重扫 vs 最接近点位（短窗更准）
   .entry_count() / .entry_path(i) / .entry_old(i) / .entry_new(i) / .entry_delta(i)

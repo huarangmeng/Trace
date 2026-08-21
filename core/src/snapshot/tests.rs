@@ -1,7 +1,10 @@
-//! snapshot 单测：store 存取 + 增长归因 + 保留/降采样。用临时库文件。
+//! snapshot 单测：store 存取 + 增长归因 + 保留/降采样 + 调度决策。用临时库文件。
 
 use super::store;
-use super::{growth_since, hash_path, record, WatchTarget};
+use super::{
+    decide, growth_since, hash_path, record, tick_in, SkipReason, TickReason, WatchTarget,
+};
+use crate::memory::Pressure;
 use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
@@ -118,4 +121,209 @@ fn prune_downsamples_old_points() {
     assert_eq!(count, 2, "同日老点位应降采样为一条，近点位保留");
 
     fs::remove_dir_all(std::path::Path::new("/nonexistent")).ok();
+}
+
+// ===== 调度决策（纯函数 decide + tick_in 集成） =====
+
+const HOUR: i64 = 3600;
+
+#[test]
+fn decide_first_ever_records() {
+    // 空库（无 last），任意来源、任意压力（非紧急）→ 采集。
+    assert_eq!(
+        decide(TickReason::Heartbeat, None, 10_000, HOUR, Pressure::Normal),
+        None,
+        "从未采集过应立即采集"
+    );
+    assert_eq!(
+        decide(TickReason::Launch, None, 10_000, HOUR, Pressure::Normal),
+        None
+    );
+}
+
+#[test]
+fn decide_throttles_when_interval_not_elapsed() {
+    // 距上次仅 10 分钟（< 1h），心跳/唤醒应节流跳过。
+    let last = Some(10_000);
+    let now = 10_000 + 600;
+    assert_eq!(
+        decide(TickReason::Heartbeat, last, now, HOUR, Pressure::Normal),
+        Some(SkipReason::IntervalNotElapsed)
+    );
+    assert_eq!(
+        decide(TickReason::Wake, last, now, HOUR, Pressure::Normal),
+        Some(SkipReason::IntervalNotElapsed)
+    );
+}
+
+#[test]
+fn decide_records_after_interval_elapsed() {
+    // 距上次已超过 1h，心跳应采集。
+    let last = Some(10_000);
+    let now = 10_000 + HOUR + 1;
+    assert_eq!(
+        decide(TickReason::Heartbeat, last, now, HOUR, Pressure::Normal),
+        None
+    );
+}
+
+#[test]
+fn decide_manual_ignores_interval() {
+    // 手动采集不受间隔约束：刚采过也允许再采。
+    let last = Some(10_000);
+    let now = 10_000 + 60;
+    assert_eq!(
+        decide(TickReason::Manual, last, now, HOUR, Pressure::Normal),
+        None,
+        "手动采集应无视间隔节流"
+    );
+}
+
+#[test]
+fn decide_urgent_pressure_skips_heartbeat_and_wake() {
+    // 间隔已到但内存压力紧急：心跳/唤醒让路。
+    let last = Some(0);
+    let now = HOUR + 1;
+    assert_eq!(
+        decide(TickReason::Heartbeat, last, now, HOUR, Pressure::Urgent),
+        Some(SkipReason::MemoryPressure)
+    );
+    assert_eq!(
+        decide(TickReason::Wake, last, now, HOUR, Pressure::Urgent),
+        Some(SkipReason::MemoryPressure)
+    );
+}
+
+#[test]
+fn decide_urgent_pressure_exempts_manual_and_launch() {
+    // 手动/启动豁免内存压力：用户意图或首采优先。
+    let last = Some(0);
+    let now = HOUR + 1;
+    assert_eq!(
+        decide(TickReason::Manual, last, now, HOUR, Pressure::Urgent),
+        None,
+        "手动应豁免内存压力"
+    );
+    assert_eq!(
+        decide(TickReason::Launch, last, now, HOUR, Pressure::Urgent),
+        None,
+        "启动补采应豁免内存压力"
+    );
+}
+
+#[test]
+fn decide_interval_takes_precedence_over_pressure() {
+    // 间隔未到 + 压力紧急：先命中间隔节流（更省，无需评估压力）。
+    let last = Some(10_000);
+    let now = 10_000 + 60;
+    assert_eq!(
+        decide(TickReason::Heartbeat, last, now, HOUR, Pressure::Urgent),
+        Some(SkipReason::IntervalNotElapsed)
+    );
+}
+
+#[test]
+fn decide_non_urgent_pressure_records() {
+    // 警告/正常/未知压力不阻止采集（只有紧急才让路）。
+    let last = Some(0);
+    let now = HOUR + 1;
+    for p in [Pressure::Normal, Pressure::Warning, Pressure::Unknown] {
+        assert_eq!(
+            decide(TickReason::Heartbeat, last, now, HOUR, p),
+            None,
+            "非紧急压力应照常采集"
+        );
+    }
+}
+
+#[test]
+fn tick_in_records_then_throttles() {
+    // 端到端：首次 tick 应采集；紧接着的心跳应因间隔未到而跳过。
+    let root = temp_dir("tick");
+    let db = root.join("snap.db");
+    let target_dir = root.join("cache");
+    write_file(&target_dir.join("a.bin"), 2000);
+    let targets = vec![WatchTarget { path: target_dir.clone() }];
+
+    // 首次：空库 → 采集（内存压力由真实系统读取，正常环境非紧急）。
+    let first = tick_in(&db, TickReason::Launch, &targets);
+    assert!(first.did_record, "首次应采集");
+    assert_eq!(first.recorded, 1);
+    assert_eq!(first.skip_reason, SkipReason::None);
+
+    // 紧接着的心跳：距上次不足 1h → 节流跳过。
+    let second = tick_in(&db, TickReason::Heartbeat, &targets);
+    assert!(!second.did_record, "刚采过应跳过");
+    assert_eq!(second.skip_reason, SkipReason::IntervalNotElapsed);
+
+    // 手动：无视间隔 → 再次采集。
+    let manual = tick_in(&db, TickReason::Manual, &targets);
+    assert!(manual.did_record, "手动应无视间隔再次采集");
+    assert_eq!(manual.skip_reason, SkipReason::None);
+
+    fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn tick_reason_from_code_roundtrip() {
+    assert_eq!(TickReason::from_code(0), TickReason::Heartbeat);
+    assert_eq!(TickReason::from_code(1), TickReason::Launch);
+    assert_eq!(TickReason::from_code(2), TickReason::Wake);
+    assert_eq!(TickReason::from_code(3), TickReason::Manual);
+    assert_eq!(TickReason::from_code(4), TickReason::Burst);
+    // 未知码回退为最保守的心跳。
+    assert_eq!(TickReason::from_code(99), TickReason::Heartbeat);
+}
+
+#[test]
+fn burst_uses_shorter_interval_than_baseline() {
+    // 突发的最小间隔应显著短于基线（更灵敏），基线才是 1h。
+    assert!(
+        TickReason::Burst.min_interval_secs() < TickReason::Heartbeat.min_interval_secs(),
+        "突发间隔应短于基线"
+    );
+    assert_eq!(TickReason::Heartbeat.min_interval_secs(), HOUR);
+}
+
+#[test]
+fn burst_throttled_within_short_interval() {
+    // 距上次仅 1 分钟（< 突发间隔）：突发也应节流跳过，避免边构建边猛扫。
+    let last = Some(10_000);
+    let now = 10_000 + 60;
+    let interval = TickReason::Burst.min_interval_secs();
+    assert_eq!(
+        decide(TickReason::Burst, last, now, interval, Pressure::Normal),
+        Some(SkipReason::IntervalNotElapsed)
+    );
+}
+
+#[test]
+fn burst_records_after_short_interval_but_within_baseline() {
+    // 关键场景：距上次 20 分钟——基线心跳还没到点（<1h），但突发应能补拍，
+    // 这正是"整点采样会漏掉的尖峰"被抓住的地方。
+    let last = Some(10_000);
+    let now = 10_000 + 20 * 60;
+    // 突发用短间隔 → 采集。
+    assert_eq!(
+        decide(TickReason::Burst, last, now, TickReason::Burst.min_interval_secs(), Pressure::Normal),
+        None,
+        "20 分钟后突发应补拍"
+    );
+    // 同一时刻若按基线间隔判定则仍节流（对照，证明突发确实更灵敏）。
+    assert_eq!(
+        decide(TickReason::Heartbeat, last, now, HOUR, Pressure::Normal),
+        Some(SkipReason::IntervalNotElapsed),
+        "同一时刻基线心跳仍未到点"
+    );
+}
+
+#[test]
+fn burst_still_yields_to_urgent_pressure() {
+    // 突发不豁免内存压力：紧急时仍让路（只有手动/启动豁免）。
+    let last = Some(0);
+    let now = TickReason::Burst.min_interval_secs() + 1;
+    assert_eq!(
+        decide(TickReason::Burst, last, now, TickReason::Burst.min_interval_secs(), Pressure::Urgent),
+        Some(SkipReason::MemoryPressure)
+    );
 }

@@ -12,8 +12,13 @@ use std::path::{Path, PathBuf};
 use crate::disk::{scan, ScanConfig};
 use crate::rules::{known_sources, source_by_id, RiskLevel};
 
+mod explorer_delete;
 #[cfg(test)]
 mod tests;
+
+pub use explorer_delete::{assess, delete_path, DeleteAssessment, DeleteOutcome};
+#[cfg(test)]
+pub(crate) use explorer_delete::{assess_in, delete_path_in};
 
 /// 一个可清理候选：本机存在的已知来源 + 其当前占用。
 #[derive(Debug, Clone)]

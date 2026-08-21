@@ -7,10 +7,10 @@
 // 注意：swift-bridge-build 会解析本文件，桥接文件内避免使用 `//!` 文档注释。
 
 use crate::disk::{
-    find_duplicates, find_large_files, scan, DuplicateGroup, FlatTree, LargeFile, ScanConfig,
-    ScanStats,
+    child_dir_names, find_duplicates, find_large_files, list_dir, scan, volume_usage, DirEntry,
+    DuplicateGroup, FlatTree, LargeFile, ScanConfig, ScanStats,
 };
-use crate::cleaner::{self, CleanPlan};
+use crate::cleaner::{self, assess, delete_path, CleanPlan, DeleteAssessment};
 use crate::health_number;
 use crate::memory::MemoryOverview;
 use crate::process::ProcessTree;
@@ -53,6 +53,68 @@ mod ffi {
         // 某节点的直接子目录：数量 + 第 i 个子目录的节点索引（已按体积降序）。
         fn node_child_count(&self, node: u32) -> u32;
         fn node_child_index(&self, node: u32, i: u32) -> u32;
+    }
+
+    // 卷容量：某路径所在文件系统的 total/used/free（字节）。扁平结构直接传值。
+    #[swift_bridge(swift_repr = "struct")]
+    struct DiskCapacity {
+        total: u64,
+        used: u64,
+        free: u64,
+    }
+    extern "Rust" {
+        fn disk_capacity(path: &str) -> DiskCapacity;
+    }
+
+    // 磁盘浏览器「按需单层列举」（opaque）：列出某目录的直接子项（文件 + 子
+    // 目录），每项带占用（blocks*512、目录为子树合计、已 (dev,ino) 去重）与
+    // 文件数，已按占用降序。UI 逐级下钻时对子目录路径再调一次即可，内存只驻留
+    // 当前层。
+    extern "Rust" {
+        type DirListing;
+
+        fn disk_list_dir(path: &str) -> DirListing;
+        fn entry_count(&self) -> u32;
+        fn entry_name(&self, i: u32) -> String;
+        fn entry_path(&self, i: u32) -> String;
+        fn entry_is_dir(&self, i: u32) -> bool;
+        fn entry_bytes(&self, i: u32) -> u64;
+        fn entry_file_count(&self, i: u32) -> u64;
+        // 最近修改时间（Unix 秒），供 UI 按时间排序。
+        fn entry_modified(&self, i: u32) -> u64;
+        // 类型分类编码（0其他1缓存2日志3构建4媒体5文档6压缩7代码），供筛选。
+        fn entry_category(&self, i: u32) -> u32;
+        // 当前层所有条目占用合计（供 UI 计算占比条）。
+        fn entry_total_bytes(&self) -> u64;
+    }
+
+    // 直接子目录名（opaque，廉价）：只 read_dir 一层，不扫子树、不算体积。
+    // 供 UI 父子选择联动：取消继承选中时把祖先物化为兄弟根。
+    extern "Rust" {
+        type DirChildren;
+
+        fn disk_child_dirs(path: &str) -> DirChildren;
+        fn child_count(&self) -> u32;
+        fn child_name(&self, i: u32) -> String;
+    }
+
+    // 磁盘浏览器删除的安全评估（opaque）：对任意路径给出风险分级 + 解释 + 是否
+    // 受保护 / 需确认。删除必须先经此评估（见 cleaner::explorer_delete）。
+    // risk：1=safe,2=review,3=dangerous。
+    extern "Rust" {
+        type DiskAssessment;
+
+        fn disk_assess(path: &str) -> DiskAssessment;
+        fn risk(&self) -> u32;
+        fn protected(&self) -> bool;
+        fn requires_confirm(&self) -> bool;
+        fn explanation(&self) -> String;
+    }
+
+    // 删除任意路径（先评估，受保护/未确认则拒绝）。返回结果码：
+    // 0=已删除,1=受保护(拒绝),2=需确认,3=不存在,4=IO错误。
+    extern "Rust" {
+        fn disk_delete(path: &str, confirm: bool) -> u32;
     }
 
     // 大文件结果（opaque），已按体积降序、top-N 有界。
@@ -151,7 +213,33 @@ mod ffi {
     extern "Rust" {
         // 对 rules 来源采集一次快照（写库）。返回记录目录数。
         fn snapshot_record() -> u32;
+    }
 
+    // 定时采集调度心跳（决策全在 Rust，见 snapshot::tick）：Swift 侧只在合适
+    // 时机敲一下，是否真的采集由 Rust 依"距上次多久 + 内存压力 + 触发来源"判断。
+    // reason：0=心跳,1=启动,2=唤醒,3=手动,4=突发(FSEvents)。
+    // skip_reason：0=未跳过(已采集),1=间隔未到,2=内存压力紧急。
+    #[swift_bridge(swift_repr = "struct")]
+    struct TickResult {
+        did_record: bool,
+        recorded: u32,
+        skip_reason: u32,
+    }
+    extern "Rust" {
+        fn snapshot_tick(reason: u32) -> TickResult;
+    }
+
+    // 关注目录路径集合（opaque）：= 快照采集的那批目录（rules 已注册且本机存在）。
+    // 供 Swift 侧 FSEvents 精确订阅这批目录子树，突发变化时敲 snapshot_tick(4)。
+    extern "Rust" {
+        type WatchPaths;
+
+        fn snapshot_watch_paths() -> WatchPaths;
+        fn watch_count(&self) -> u32;
+        fn watch_path(&self, i: u32) -> String;
+    }
+
+    extern "Rust" {
         type GrowthReport;
         // 过去 window_secs 内的增长归因（按增长量降序，基于两点位差）。
         fn snapshot_growth(window_secs: i64) -> GrowthReport;
@@ -243,6 +331,120 @@ fn disk_scan(path: &str, max_depth: u32) -> DiskScanResult {
     let (tree, stats) = scan(cfg);
     let flat = FlatTree::from_tree(&tree);
     DiskScanResult { flat, stats }
+}
+
+// ---- 卷容量 ----
+
+fn disk_capacity(path: &str) -> ffi::DiskCapacity {
+    let v = volume_usage(&PathBuf::from(path));
+    ffi::DiskCapacity {
+        total: v.total,
+        used: v.used(),
+        free: v.free,
+    }
+}
+
+// ---- 磁盘浏览器：按需单层列举 ----
+
+pub struct DirListing {
+    entries: Vec<DirEntry>,
+}
+
+impl DirListing {
+    fn entry_count(&self) -> u32 {
+        self.entries.len() as u32
+    }
+    fn entry_name(&self, i: u32) -> String {
+        self.entries
+            .get(i as usize)
+            .and_then(|e| e.path.file_name())
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    }
+    fn entry_path(&self, i: u32) -> String {
+        self.entries
+            .get(i as usize)
+            .map(|e| e.path.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    }
+    fn entry_is_dir(&self, i: u32) -> bool {
+        self.entries.get(i as usize).map(|e| e.is_dir).unwrap_or(false)
+    }
+    fn entry_bytes(&self, i: u32) -> u64 {
+        self.entries.get(i as usize).map(|e| e.size_bytes).unwrap_or(0)
+    }
+    fn entry_file_count(&self, i: u32) -> u64 {
+        self.entries.get(i as usize).map(|e| e.file_count).unwrap_or(0)
+    }
+    fn entry_modified(&self, i: u32) -> u64 {
+        self.entries.get(i as usize).map(|e| e.modified_secs).unwrap_or(0)
+    }
+    fn entry_category(&self, i: u32) -> u32 {
+        self.entries
+            .get(i as usize)
+            .map(|e| e.category.code())
+            .unwrap_or(0)
+    }
+    fn entry_total_bytes(&self) -> u64 {
+        self.entries.iter().map(|e| e.size_bytes).sum()
+    }
+}
+
+fn disk_list_dir(path: &str) -> DirListing {
+    let entries = list_dir(&PathBuf::from(path));
+    DirListing { entries }
+}
+
+// ---- 磁盘浏览器：直接子目录名（父子选择联动用） ----
+
+pub struct DirChildren {
+    names: Vec<String>,
+}
+
+impl DirChildren {
+    fn child_count(&self) -> u32 {
+        self.names.len() as u32
+    }
+    fn child_name(&self, i: u32) -> String {
+        self.names.get(i as usize).cloned().unwrap_or_default()
+    }
+}
+
+fn disk_child_dirs(path: &str) -> DirChildren {
+    DirChildren {
+        names: child_dir_names(&PathBuf::from(path)),
+    }
+}
+
+// ---- 磁盘浏览器：任意路径安全删除 ----
+
+pub struct DiskAssessment {
+    inner: DeleteAssessment,
+}
+
+impl DiskAssessment {
+    fn risk(&self) -> u32 {
+        self.inner.risk.code()
+    }
+    fn protected(&self) -> bool {
+        self.inner.protected
+    }
+    fn requires_confirm(&self) -> bool {
+        self.inner.requires_confirm()
+    }
+    fn explanation(&self) -> String {
+        self.inner.explanation.clone()
+    }
+}
+
+fn disk_assess(path: &str) -> DiskAssessment {
+    DiskAssessment {
+        inner: assess(&PathBuf::from(path)),
+    }
+}
+
+fn disk_delete(path: &str, confirm: bool) -> u32 {
+    delete_path(&PathBuf::from(path), confirm).code()
 }
 
 // ---- 大文件 ----
@@ -488,10 +690,41 @@ fn clean_preview_cached(max_age_secs: i64) -> CleanPreview {
 
 fn clean_execute(source_id: &str, confirm: bool) -> u32 {
     cleaner::execute(source_id, confirm).code()
-}-
+}
 
 fn snapshot_record() -> u32 {
     crate::snapshot::record_sources() as u32
+}
+
+fn snapshot_tick(reason: u32) -> ffi::TickResult {
+    let outcome = crate::snapshot::tick(crate::snapshot::TickReason::from_code(reason));
+    ffi::TickResult {
+        did_record: outcome.did_record,
+        recorded: outcome.recorded as u32,
+        skip_reason: outcome.skip_reason.code(),
+    }
+}
+
+// 关注目录路径：= 快照采集的那批目录，供 Swift FSEvents 精确订阅。
+pub struct WatchPaths {
+    paths: Vec<String>,
+}
+
+impl WatchPaths {
+    fn watch_count(&self) -> u32 {
+        self.paths.len() as u32
+    }
+    fn watch_path(&self, i: u32) -> String {
+        self.paths.get(i as usize).cloned().unwrap_or_default()
+    }
+}
+
+fn snapshot_watch_paths() -> WatchPaths {
+    let paths = crate::snapshot::watch_targets_from_rules()
+        .into_iter()
+        .map(|t| t.path.to_string_lossy().into_owned())
+        .collect();
+    WatchPaths { paths }
 }
 
 pub struct GrowthReport {

@@ -3,7 +3,8 @@
 //! 用临时目录构造真实文件系统结构，覆盖低内存硬指标之外的**功能正确性**。
 
 use super::{
-    find_duplicates, find_large_files, scan, DeltaKind, DirIndex, FlatTree, ScanConfig,
+    child_dir_names, classify, find_duplicates, find_large_files, list_dir, scan, Category,
+    DeltaKind, DirIndex, FlatTree, ScanConfig,
 };
 use std::fs;
 use std::io::Write;
@@ -252,6 +253,110 @@ fn duplicates_ignore_hardlinks() {
 
     let groups = find_duplicates(&ScanConfig::new(&root), 1);
     assert!(groups.is_empty(), "hardlink 不算重复");
+
+    fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn lists_dir_entries_with_sizes_sorted() {
+    // 当前层应同时列出文件与子目录，各带占用；目录体积为其子树合计。
+    let root = temp_root("listdir");
+    write_file(&root.join("big/x.bin"), 900_000);
+    write_file(&root.join("big/deep/y.bin"), 100_000);
+    write_file(&root.join("small.bin"), 500);
+    fs::create_dir_all(root.join("empty")).unwrap();
+
+    let entries = list_dir(&root);
+
+    // 三个直接子项：big/（目录）、small.bin（文件）、empty/（空目录）。
+    assert_eq!(entries.len(), 3, "应列出 big/ small.bin empty/ 三项");
+
+    // 按占用降序：big 最大且为目录，含子树两文件之和。
+    let big = &entries[0];
+    assert!(big.path.ends_with("big"));
+    assert!(big.is_dir);
+    let expected_big = on_disk(&root.join("big/x.bin")) + on_disk(&root.join("big/deep/y.bin"));
+    assert_eq!(big.size_bytes, expected_big, "目录体积应为子树合计");
+    assert_eq!(big.file_count, 2, "big 子树含 2 个文件");
+
+    // small.bin 是文件，体积为自身磁盘占用。
+    let small = entries.iter().find(|e| e.path.ends_with("small.bin")).unwrap();
+    assert!(!small.is_dir);
+    assert_eq!(small.size_bytes, on_disk(&root.join("small.bin")));
+    assert_eq!(small.file_count, 1);
+
+    // 空目录也应出现，占用为 0。
+    let empty = entries.iter().find(|e| e.path.ends_with("empty")).unwrap();
+    assert!(empty.is_dir);
+    assert_eq!(empty.size_bytes, 0);
+    assert_eq!(empty.file_count, 0);
+
+    fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn list_dir_dedups_hardlinks_in_subtree() {
+    // 子目录内的 hardlink 只应计一次，目录体积不因硬链接翻倍。
+    let root = temp_root("listdir-hl");
+    let original = root.join("d/orig.bin");
+    write_file(&original, 6000);
+    fs::hard_link(&original, root.join("d/link.bin")).unwrap();
+
+    let entries = list_dir(&root);
+    let d = entries.iter().find(|e| e.path.ends_with("d")).unwrap();
+    assert_eq!(d.size_bytes, on_disk(&original), "hardlink 子项不重复计入");
+    assert_eq!(d.file_count, 1, "去重后只计一个文件");
+
+    fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn classify_by_name_and_extension() {
+    // 目录名标记。
+    assert_eq!(classify(Path::new("/x/node_modules"), true), Category::Build);
+    assert_eq!(classify(Path::new("/x/Library/Caches"), true), Category::Cache);
+    assert_eq!(classify(Path::new("/x/logs"), true), Category::Log);
+    // 路径中含 /caches/ 的文件也归缓存。
+    assert_eq!(classify(Path::new("/x/Caches/blob.bin"), false), Category::Cache);
+    // 扩展名。
+    assert_eq!(classify(Path::new("/x/a.mp4"), false), Category::Media);
+    assert_eq!(classify(Path::new("/x/a.pdf"), false), Category::Document);
+    assert_eq!(classify(Path::new("/x/a.zip"), false), Category::Archive);
+    assert_eq!(classify(Path::new("/x/a.rs"), false), Category::Code);
+    assert_eq!(classify(Path::new("/x/a.log"), false), Category::Log);
+    // 未识别。
+    assert_eq!(classify(Path::new("/x/mystery"), false), Category::Other);
+}
+
+#[test]
+fn list_dir_fills_category() {
+    let root = temp_root("cat");
+    write_file(&root.join("movie.mp4"), 2000);
+    write_file(&root.join("notes.md"), 100);
+    fs::create_dir_all(root.join("node_modules")).unwrap();
+
+    let entries = list_dir(&root);
+    let mp4 = entries.iter().find(|e| e.path.ends_with("movie.mp4")).unwrap();
+    let md = entries.iter().find(|e| e.path.ends_with("notes.md")).unwrap();
+    let nm = entries.iter().find(|e| e.path.ends_with("node_modules")).unwrap();
+    assert_eq!(mp4.category, Category::Media);
+    assert_eq!(md.category, Category::Document);
+    assert_eq!(nm.category, Category::Build);
+
+    fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn child_dir_names_lists_only_subdirs() {
+    let root = temp_root("children");
+    fs::create_dir_all(root.join("alpha")).unwrap();
+    fs::create_dir_all(root.join("beta")).unwrap();
+    write_file(&root.join("file.txt"), 10); // 文件不应出现
+    // 符号链接目录不跟随（与列举口径一致）。
+    let _ = std::os::unix::fs::symlink(root.join("alpha"), root.join("link"));
+
+    let names = child_dir_names(&root);
+    assert_eq!(names, vec!["alpha".to_string(), "beta".to_string()]);
 
     fs::remove_dir_all(&root).ok();
 }

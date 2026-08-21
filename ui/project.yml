@@ -50,7 +50,7 @@ targets:
         GENERATE_INFOPLIST_FILE: YES
         INFOPLIST_KEY_CFBundleDisplayName: Trace
         INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.developer-tools
-        # 菜单栏 App：无 Dock 图标、无主窗口，点顶部图标弹出面板。
+        # 菜单栏 App：无 Dock 图标、无主窗口，点顶部图标弹出面板（像 JetBrains Toolbox）。
         INFOPLIST_KEY_LSUIElement: YES
         # macOS App 沙盒会限制全盘扫描；M1 阶段先关闭沙盒便于本地验证。
         ENABLE_APP_SANDBOX: NO

@@ -8,22 +8,28 @@
 //! - `walk`：可复用的并行遍历（read_dir + stat + 流式产出），供以下复用。
 //! - `model`：扫描配置、目录级聚合节点、扁平树、统计。
 //! - `scanner`：并行 scan + 去重 + 聚合，产出目录树。
+//! - `explorer`：磁盘浏览器的按需单层列举（看清每个文件/目录占用）。
 //! - `large_files`：有界 top-N 大文件。
 //! - `duplicates`：重复文件（哈希 + 逐字节校验）。
 //! - `index`：path->size 索引 + diff（增长归因基础）。
+//! - `volume`：卷容量（statvfs：total/free）。
 
 mod duplicates;
+mod explorer;
 mod index;
 mod large_files;
 mod model;
 mod scanner;
+mod volume;
 mod walk;
 
 pub use duplicates::{find_duplicates, DuplicateGroup};
+pub use explorer::{child_dir_names, classify, list_dir, Category, DirEntry};
 pub use index::{DeltaKind, DirDelta, DirIndex};
 pub use large_files::{find_large_files, LargeFile};
 pub use model::{DirNode, FlatNode, FlatTree, ScanConfig, ScanStats};
 pub use scanner::scan;
+pub use volume::{volume_usage, VolumeUsage};
 
 #[cfg(test)]
 mod tests;

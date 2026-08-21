@@ -66,14 +66,20 @@ OK: swift-bridge Rust<->Swift 打通
 - ✅ M3 已暴露 FFI：`clean_preview() -> CleanPreview`（逐候选读 id/name/risk/explanation/bytes）、`clean_execute(source_id, confirm) -> 码`。
 - ✅ **M4 历史快照**（[snapshot/](src/snapshot)，SQLite/rusqlite bundled）：只存 `path_hash + size + timestamp`，不存文件内容。
   `record()` 对 rules 来源采集体积（复用 disk::scan）+ 保留策略（48h 前降采样为天级、90d 前删）；
-  增长归因 `growth_since`（窗口两端差）与 `growth_recent_live`（实时重扫 vs 最接近点位，短窗更准）。单测 4 项（内存/临时库）。
+  增长归因 `growth_since`（窗口两端差）与 `growth_recent_live`（实时重扫 vs 最接近点位，短窗更准）。
+- ✅ **定时采集决策**（决策收敛在 Rust）：`tick(reason)` 读"距上次采集时间 + 内存压力 + 触发来源"决定是否采集；
+  纯函数 `decide` 规则——间隔未到→跳过（手动豁免）、内存压力紧急→跳过（手动/启动豁免）、否则采集。间隔按来源选取（突发 10min / 其余 1h）。Swift 侧只负责"何时敲一下"。
+  单测 18 项（内存/临时库 + 调度决策矩阵穷举 + 突发短间隔）。
 - ✅ **清理提速**：`preview_cached(max_age)` 体积优先取快照缓存，缺失/过期才实扫。
   实测：实扫预览 **26.9s → 缓存 0.002s**（约 1.3 万倍），大缓存（63GB Gradle）不再每次遍历。
-- ✅ M4 已暴露 FFI：`snapshot_record()`、`snapshot_growth(window)`、`snapshot_growth_recent(window)`、`clean_preview_cached(max_age)`（候选带 `from_cache` 标记）。
+- ✅ M4 已暴露 FFI：`snapshot_record()`、`snapshot_tick(reason) -> TickResult`（did_record/recorded/skip_reason，reason 含 4=突发）、`snapshot_watch_paths()`（关注目录路径，供 FSEvents 订阅）、`snapshot_growth(window)`、`snapshot_growth_recent(window)`、`clean_preview_cached(max_age)`（候选带 `from_cache` 标记）。
 - ✅ **SwiftUI 菜单栏 App**（[ui/](../ui)）：`MenuBarExtra(.window)` + `LSUIElement`，常驻状态栏、点图标弹面板、无 Dock 图标。
-  面板含三数字概览（内存/压力）+ 清理卡片（风险色标 + 解释 + 可回收体积），dangerous 弹二次确认。已用 Computer Use 实测渲染与确认弹窗。
-  拆分：[TraceApp](../ui/TraceApp.swift)（入口）/ [FFIBridge](../ui/FFIBridge.swift)（FFI 门面）/ [PanelView](../ui/PanelView.swift)（面板）/ [CleanupView](../ui/CleanupView.swift)（清理卡片）。
-- ⏭️ 下一步：定时采集调度（每小时基线 + FSEvents/唤醒补采）；增长归因接入 SwiftUI（"最近 1 小时谁占的"）；UI 清理预览切到 `clean_preview_cached`。
+  面板含三数字概览（内存/压力）+ **增长归因"谁占的"**（时间窗 1h/24h/7d，1h 用实时重扫）+ 清理卡片（风险色标 + 解释 + 可回收体积，走快照缓存秒出），dangerous 弹二次确认。
+  拆分：[TraceApp](../ui/TraceApp.swift)（入口）/ [FFIBridge](../ui/FFIBridge.swift)（FFI 门面）/ [PanelView](../ui/PanelView.swift)（面板+状态）/ [GrowthView](../ui/GrowthView.swift)（增长归因）/ [CleanupView](../ui/CleanupView.swift)（清理卡片）。
+- ✅ **定时采集调度**（[ui/SnapshotScheduler.swift](../ui/SnapshotScheduler.swift)）：`NSBackgroundActivityScheduler`（省电·可合并·`.background` QoS）跑心跳 + `NSWorkspace.didWakeNotification` 唤醒补采 + App 启动补采 + FSEvents 突发补采；只触发，不决策（决策在 Rust `tick`）。
+- ✅ **FSEvents 突发补采**（[ui/BurstWatcher.swift](../ui/BurstWatcher.swift)）：`FSEventStreamCreate` 挂后台 dispatch 队列，只订阅 `snapshot_watch_paths()` 那批目录；去抖后敲 `tick(.burst)`，突发用 10min 短间隔（vs 基线 1h）。三重护栏（FSEvents latency + 去抖 + Rust 节流）防"边构建边猛扫"。
+- ✅ **立即采集入口**（[ui/GrowthView.swift](../ui/GrowthView.swift) 内"谁占的"区）：手动敲 `tick(.manual)`（不受节流），采后重算增长并展示最近一次采集状态（`statusMessage`：已采集 N 个目录 / 距上次不足间隔 / 内存压力已跳过）。
+- ⏭️ 下一步：待定（M4 历史快照全链路已闭环：采集调度 + 增长归因 + 手动采集 + 状态可视化）。
 
 ## Xcode 工程
 

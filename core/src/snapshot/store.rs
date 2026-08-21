@@ -145,6 +145,17 @@ pub fn path_of(conn: &Connection, path_hash: i64) -> Result<Option<String>> {
         .ok())
 }
 
+/// 全表最近一次采集时间（所有 path 的 max taken_at）。用于调度判断距上次多久。
+/// 空库返回 None。
+pub fn latest_taken_at(conn: &Connection) -> Result<Option<i64>> {
+    // MAX 在空表返回 NULL，用 Option 承接。
+    conn.query_row(
+        "SELECT MAX(taken_at) FROM dir_snapshot",
+        [],
+        |r| r.get::<_, Option<i64>>(0),
+    )
+}
+
 /// 保留/降采样：
 /// - 早于 `daily_before`（如 now-48h）的点位，每个 path_hash 每天只留最新一条；
 /// - 早于 `hard_limit`（如 now-90d）的点位直接删除。

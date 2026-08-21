@@ -1,7 +1,10 @@
 //! cleaner 单测：在临时"假家目录"里构造已知来源的固定路径，
 //! 验证预览发现、安全删除、确认门槛、越权保护。**不碰真实用户文件**。
 
-use super::{execute_in, preview_in, CleanOutcome};
+use super::{
+    assess_in, delete_path_in, execute_in, preview_in, CleanOutcome, DeleteOutcome,
+};
+use crate::rules::RiskLevel;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -99,5 +102,114 @@ fn absent_source_reports_not_present() {
     let outcome = execute_in(&home, "npm.cache", false);
     assert_eq!(outcome, CleanOutcome::NotPresent);
 
+    fs::remove_dir_all(&home).ok();
+}
+
+// ---- 任意路径安全删除链路（磁盘浏览器） ----
+
+#[test]
+fn assess_protects_system_and_home_roots() {
+    let home = fake_home("assess-protect");
+    // 根、系统目录、家目录本身、家目录顶层关键目录：一律受保护。
+    let protected: [PathBuf; 6] = [
+        PathBuf::from("/"),
+        PathBuf::from("/System/Library"),
+        PathBuf::from("/usr/bin"),
+        home.clone(),
+        home.join("Library"),
+        home.join("Documents"),
+    ];
+    for p in &protected {
+        let a = assess_in(&home, p);
+        assert!(a.protected, "应为受保护路径: {}", p.display());
+        assert!(a.requires_confirm());
+    }
+    fs::remove_dir_all(&home).ok();
+}
+
+#[test]
+fn assess_classifies_cache_as_safe() {
+    let home = fake_home("assess-cache");
+    // 家目录下的缓存目录（非顶层保护项）→ Safe。
+    let cache = home.join("Library/Caches/com.example/blob");
+    let a = assess_in(&home, &cache);
+    assert!(!a.protected);
+    assert_eq!(a.risk, RiskLevel::Safe);
+    fs::remove_dir_all(&home).ok();
+}
+
+#[test]
+fn assess_uses_known_source_rule() {
+    let home = fake_home("assess-rule");
+    // 命中已知来源（DerivedData=Safe）应沿用其分级。
+    let dd = home.join("Library/Developer/Xcode/DerivedData/Proj");
+    let a = assess_in(&home, &dd);
+    assert!(!a.protected);
+    assert_eq!(a.risk, RiskLevel::Safe);
+    fs::remove_dir_all(&home).ok();
+}
+
+#[test]
+fn assess_user_content_is_dangerous() {
+    let home = fake_home("assess-doc");
+    // 个人文档区里的文件（非 Documents 目录本体）→ Dangerous。
+    let doc = home.join("Documents/thesis/final.pdf");
+    let a = assess_in(&home, &doc);
+    assert!(!a.protected);
+    assert_eq!(a.risk, RiskLevel::Dangerous);
+    assert!(a.requires_confirm());
+    fs::remove_dir_all(&home).ok();
+}
+
+#[test]
+fn delete_refuses_protected_even_with_confirm() {
+    let home = fake_home("del-protected");
+    // 试图删家目录顶层的 Documents 本体：即使 confirm=true 也必须拒绝。
+    let docs = home.join("Documents");
+    write_file(&docs.join("keep.txt"), 100);
+    let out = delete_path_in(&home, &docs, true);
+    assert_eq!(out, DeleteOutcome::Protected);
+    assert!(docs.exists(), "受保护目录不应被删除");
+    fs::remove_dir_all(&home).ok();
+}
+
+#[test]
+fn delete_dangerous_requires_confirm_then_deletes() {
+    let home = fake_home("del-danger");
+    let target = home.join("Documents/notes/draft.md");
+    write_file(&target, 200);
+
+    // 未确认：拒绝，文件仍在。
+    let out1 = delete_path_in(&home, &target, false);
+    assert_eq!(out1, DeleteOutcome::ConfirmRequired);
+    assert!(target.exists());
+
+    // 确认后：删除。
+    let out2 = delete_path_in(&home, &target, true);
+    assert_eq!(out2, DeleteOutcome::Deleted);
+    assert!(!target.exists());
+
+    fs::remove_dir_all(&home).ok();
+}
+
+#[test]
+fn delete_safe_cache_without_confirm() {
+    let home = fake_home("del-safe-cache");
+    let target = home.join("Library/Caches/com.example/blob.bin");
+    write_file(&target, 500);
+    // Safe（缓存）无需确认即可删。
+    let out = delete_path_in(&home, &target, false);
+    assert_eq!(out, DeleteOutcome::Deleted);
+    assert!(!target.exists());
+    fs::remove_dir_all(&home).ok();
+}
+
+#[test]
+fn delete_blocks_traversal_escape() {
+    let home = fake_home("del-escape");
+    // 用 .. 逃逸到系统目录也应被规范化后拦下。
+    let escape = home.join("Library/Caches/../../../../../../etc");
+    let out = delete_path_in(&home, &escape, true);
+    assert_eq!(out, DeleteOutcome::Protected, "词法归一后应命中系统保护");
     fs::remove_dir_all(&home).ok();
 }

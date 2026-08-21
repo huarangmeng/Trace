@@ -77,6 +77,227 @@ struct ProcKindGroup: Identifiable {
     let rss: UInt64
 }
 
+// MARK: - 磁盘
+
+/// 卷容量（某路径所在文件系统）。
+struct DiskCapacityInfo {
+    var total: UInt64 = 0
+    var used: UInt64 = 0
+    var free: UInt64 = 0
+
+    var usedRatio: Double { total == 0 ? 0 : Double(used) / Double(total) }
+}
+
+/// 条目类型分类（对齐 Rust Category::code）。判断在 Rust，这里只映射展示。
+enum EntryCategory: UInt32, CaseIterable, Identifiable {
+    case other = 0
+    case cache = 1
+    case log = 2
+    case build = 3
+    case media = 4
+    case document = 5
+    case archive = 6
+    case code = 7
+    var id: UInt32 { rawValue }
+
+    var label: String {
+        switch self {
+        case .other: return "其他"
+        case .cache: return "缓存"
+        case .log: return "日志"
+        case .build: return "构建产物"
+        case .media: return "媒体"
+        case .document: return "文档"
+        case .archive: return "压缩包"
+        case .code: return "代码"
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .other: return "questionmark.folder"
+        case .cache: return "arrow.triangle.2.circlepath"
+        case .log: return "text.alignleft"
+        case .build: return "hammer"
+        case .media: return "photo"
+        case .document: return "doc.text"
+        case .archive: return "archivebox"
+        case .code: return "chevron.left.forwardslash.chevron.right"
+        }
+    }
+}
+
+/// 磁盘浏览器里当前层的一个条目：一个文件或一个子目录。
+struct DirEntryInfo: Identifiable {
+    let id: String        // 用完整路径作为稳定标识
+    let name: String
+    let path: String
+    let isDir: Bool
+    let bytes: UInt64     // 文件为自身占用；目录为其子树合计（已去重）
+    let fileCount: UInt64
+    let modifiedSecs: UInt64  // 最近修改时间（Unix 秒），供按时间排序
+    let category: EntryCategory
+
+    var ratio: Double = 0 // 占当前层合计的比例（由门面填充，供占比条使用）
+}
+
+/// 删除某路径的安全评估（来自 Rust cleaner::assess）。
+struct DiskDeleteAssessment {
+    let risk: UInt32          // 1安全 2审阅 3危险
+    let protected: Bool       // 受保护路径，禁止删除
+    let requiresConfirm: Bool // 需二次确认（危险或受保护）
+    let explanation: String
+
+    var riskLabel: String {
+        switch risk {
+        case 1: return "安全"
+        case 2: return "审阅"
+        case 3: return "危险"
+        default: return "—"
+        }
+    }
+}
+
+/// 删除任意路径的结果码（对齐 Rust DeleteOutcome::code）。
+enum DiskDeleteResult: UInt32 {
+    case deleted = 0
+    case protectedPath = 1
+    case confirmRequired = 2
+    case notPresent = 3
+    case ioError = 4
+
+    var message: String {
+        switch self {
+        case .deleted: return "已删除"
+        case .protectedPath: return "受保护，已阻止"
+        case .confirmRequired: return "需要确认"
+        case .notPresent: return "已不存在"
+        case .ioError: return "删除失败"
+        }
+    }
+}
+
+/// 磁盘浏览器的排序维度（product-design §4）。
+enum DiskSortKey: String, CaseIterable, Identifiable {
+    case size = "占用"
+    case modified = "时间"
+    case name = "名称"
+    case count = "条目数"
+    var id: String { rawValue }
+}
+
+/// 体积阈值筛选（product-design §4：如 >1GB）。
+enum SizeThreshold: String, CaseIterable, Identifiable {
+    case all = "全部"
+    case mb10 = ">10MB"
+    case mb100 = ">100MB"
+    case gb1 = ">1GB"
+    var id: String { rawValue }
+
+    var minBytes: UInt64 {
+        switch self {
+        case .all: return 0
+        case .mb10: return 10 * 1024 * 1024
+        case .mb100: return 100 * 1024 * 1024
+        case .gb1: return 1024 * 1024 * 1024
+        }
+    }
+}
+
+/// 时间窗筛选（product-design §4：如 7 天内新增）。按修改时间过滤。
+enum TimeWindow: String, CaseIterable, Identifiable {
+    case all = "不限"
+    case day1 = "24小时"
+    case day7 = "7天"
+    case day30 = "30天"
+    var id: String { rawValue }
+
+    /// 该窗口的起始 Unix 秒（早于此的被过滤掉）；`all` 为 0（不限）。
+    var sinceSecs: UInt64 {
+        let now = UInt64(Date().timeIntervalSince1970)
+        switch self {
+        case .all: return 0
+        case .day1: return now >= 86400 ? now - 86400 : 0
+        case .day7: return now >= 7 * 86400 ? now - 7 * 86400 : 0
+        case .day30: return now >= 30 * 86400 ? now - 30 * 86400 : 0
+        }
+    }
+}
+
+/// 当前层的筛选条件（纯视图过滤，作用于已列举的数据，不触发重扫）。
+struct DiskFilter {
+    /// 选中的类型集合；空集表示不按类型过滤（全部）。
+    var categories: Set<EntryCategory> = []
+    var size: SizeThreshold = .all
+    var time: TimeWindow = .all
+
+    var isActive: Bool { !categories.isEmpty || size != .all || time != .all }
+
+    /// 某条目是否通过筛选。
+    func matches(_ e: DirEntryInfo) -> Bool {
+        if !categories.isEmpty && !categories.contains(e.category) { return false }
+        if e.bytes < size.minBytes { return false }
+        // 时间窗：mtime 早于窗口起点则过滤（0 表示未知时间，宽松放行）。
+        let since = time.sinceSecs
+        if since > 0 && e.modifiedSecs != 0 && e.modifiedSecs < since { return false }
+        return true
+    }
+}
+
+
+// MARK: - 增长归因（历史快照）
+
+struct GrowthItem: Identifiable {
+    let id = UUID()
+    let path: String
+    let oldSize: UInt64
+    let newSize: UInt64
+    let delta: Int64   // 正=增长，负=缩小
+
+    /// 目录名（末段），用于紧凑展示。
+    var name: String {
+        (path as NSString).lastPathComponent
+    }
+}
+
+// MARK: - 定时采集调度
+
+/// 一次采集心跳的触发来源（对齐 Rust snapshot::TickReason::from_code）。
+enum TickReason: UInt32 {
+    case heartbeat = 0  // 定时心跳（每小时基线）
+    case launch = 1     // App 启动补采
+    case wake = 2       // 系统唤醒补采
+    case manual = 3     // 用户手动采集
+    case burst = 4      // FSEvents 突发补采（关注目录短时间大幅变化）
+}
+
+/// 一次采集心跳的结果（决策全在 Rust，见 snapshot::tick）。
+struct TickOutcome {
+    let didRecord: Bool
+    let recorded: UInt32
+    let skipReason: UInt32  // 0未跳过 1间隔未到 2内存压力紧急
+
+    var skipLabel: String {
+        switch skipReason {
+        case 1: return "距上次采集不足间隔"
+        case 2: return "内存压力紧急，让路"
+        default: return didRecord ? "已采集" : "未采集"
+        }
+    }
+
+    /// 面向用户的一句话状态：采集成功给出目录数，跳过给出原因。
+    var statusMessage: String {
+        if didRecord {
+            return "已采集 \(recorded) 个目录"
+        }
+        switch skipReason {
+        case 1: return "已是最新（距上次采集不足间隔）"
+        case 2: return "内存压力紧急，已跳过让路"
+        default: return "无可采集的目录"
+        }
+    }
+}
+
 // MARK: - Bridge 门面
 
 enum TraceCore {
@@ -91,9 +312,9 @@ enum TraceCore {
         )
     }
 
-    /// 清理预览：返回本机存在的可清理来源（已按体积降序）。
+    /// 清理预览（快照提速版）：体积优先取历史快照缓存（默认 24h 有效），大缓存秒出。
     static func cleanPreview() -> [CleanSource] {
-        let p = clean_preview()
+        let p = clean_preview_cached(24 * 3600)
         let n = p.cand_count()
         var out: [CleanSource] = []
         out.reserveCapacity(Int(n))
@@ -117,6 +338,64 @@ enum TraceCore {
         return CleanResult(rawValue: code) ?? .ioError
     }
 
+    /// 采集一次快照（对 rules 来源）。返回记录目录数。
+    @discardableResult
+    static func snapshotRecord() -> UInt32 {
+        snapshot_record()
+    }
+
+    /// 采集心跳：是否真的采集由 Rust 依"距上次多久 + 内存压力 + 触发来源"决策。
+    /// Swift 侧只在合适时机（心跳/启动/唤醒/突发/手动）敲一下本方法。
+    @discardableResult
+    static func snapshotTick(_ reason: TickReason) -> TickOutcome {
+        let r = snapshot_tick(reason.rawValue)
+        return TickOutcome(
+            didRecord: r.did_record,
+            recorded: r.recorded,
+            skipReason: r.skip_reason
+        )
+    }
+
+    /// 关注目录路径 = 快照采集的那批目录（rules 已注册且本机存在）。
+    /// 供 FSEvents 精确订阅这批目录子树。
+    static func watchPaths() -> [String] {
+        let w = snapshot_watch_paths()
+        let n = w.watch_count()
+        var out: [String] = []
+        out.reserveCapacity(Int(n))
+        for i in 0..<n {
+            out.append(w.watch_path(i).toString())
+        }
+        return out
+    }
+
+    /// 最近 window 秒的增长归因（实时重扫 vs 最接近历史点位；短窗更准）。
+    /// 只返回真正增长（delta > 0）的项，按增长量降序。
+    static func growthRecent(windowSecs: Int64) -> [GrowthItem] {
+        readGrowth(snapshot_growth_recent(windowSecs))
+    }
+
+    /// 过去 window 秒的增长归因（窗口两端点位差）。
+    static func growthSince(windowSecs: Int64) -> [GrowthItem] {
+        readGrowth(snapshot_growth(windowSecs))
+    }
+
+    private static func readGrowth(_ report: GrowthReport) -> [GrowthItem] {
+        let n = report.entry_count()
+        var out: [GrowthItem] = []
+        for i in 0..<n {
+            let delta = report.entry_delta(i)
+            guard delta > 0 else { continue }  // 只展示增长
+            out.append(GrowthItem(
+                path: report.entry_path(i).toString(),
+                oldSize: report.entry_old(i),
+                newSize: report.entry_new(i),
+                delta: delta
+            ))
+        }
+        return out
+    }
+
     /// 进程按类别聚合（内存降序）。
     static func processKindGroups() -> [ProcKindGroup] {
         let snap = process_snapshot()
@@ -131,6 +410,68 @@ enum TraceCore {
             ))
         }
         return out
+    }
+
+    // MARK: 磁盘
+
+    /// 卷容量：某路径（默认根卷 /）所在文件系统的 total/used/free。
+    static func diskCapacity(path: String = "/") -> DiskCapacityInfo {
+        let c = disk_capacity(path)
+        return DiskCapacityInfo(total: c.total, used: c.used, free: c.free)
+    }
+
+    /// 列出某目录的直接子项（文件 + 子目录），每项带占用与文件数，已按占用降序。
+    /// 供磁盘浏览器逐级下钻：进入哪层就列哪层，内存只驻留当前层。
+    /// 每项的 `ratio` 以「当前层最大项」为基准，便于占比条一眼看出相对大小。
+    static func listDir(_ path: String) -> [DirEntryInfo] {
+        let listing = disk_list_dir(path)
+        let n = listing.entry_count()
+        let maxBytes = n > 0 ? listing.entry_bytes(0) : 0  // 已降序，首项最大
+        var out: [DirEntryInfo] = []
+        out.reserveCapacity(Int(n))
+        for i in 0..<n {
+            let bytes = listing.entry_bytes(i)
+            out.append(DirEntryInfo(
+                id: listing.entry_path(i).toString(),
+                name: listing.entry_name(i).toString(),
+                path: listing.entry_path(i).toString(),
+                isDir: listing.entry_is_dir(i),
+                bytes: bytes,
+                fileCount: listing.entry_file_count(i),
+                modifiedSecs: listing.entry_modified(i),
+                category: EntryCategory(rawValue: listing.entry_category(i)) ?? .other,
+                ratio: maxBytes == 0 ? 0 : Double(bytes) / Double(maxBytes)
+            ))
+        }
+        return out
+    }
+
+    /// 某目录的直接子目录名（廉价，只 read_dir 一层）。供父子选择联动。
+    static func childDirNames(_ path: String) -> [String] {
+        let c = disk_child_dirs(path)
+        let n = c.child_count()
+        var out: [String] = []
+        out.reserveCapacity(Int(n))
+        for i in 0..<n { out.append(c.child_name(i).toString()) }
+        return out
+    }
+
+    /// 评估某路径的删除风险（分级 + 解释 + 是否受保护/需确认）。纯逻辑，很快。
+    static func assessDelete(_ path: String) -> DiskDeleteAssessment {
+        let a = disk_assess(path)
+        return DiskDeleteAssessment(
+            risk: a.risk(),
+            protected: a.protected(),
+            requiresConfirm: a.requires_confirm(),
+            explanation: a.explanation().toString()
+        )
+    }
+
+    /// 删除任意路径（Rust 侧先评估：受保护/未确认会被拒绝）。
+    @discardableResult
+    static func deletePath(_ path: String, confirm: Bool) -> DiskDeleteResult {
+        let code = disk_delete(path, confirm)
+        return DiskDeleteResult(rawValue: code) ?? .ioError
     }
 }
 
