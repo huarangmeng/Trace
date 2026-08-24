@@ -308,6 +308,17 @@ final class DiskScanJob {
     }
 }
 
+/// 单个文件/目录的基础信息（按需 stat，实时最新）。供点开文件时展示，辅助删除决策。
+struct FileDetail {
+    let exists: Bool
+    let name: String
+    let ext: String        // 扩展名，无则空串
+    let isDir: Bool
+    let sizeBytes: UInt64
+    let createdSecs: UInt64
+    let modifiedSecs: UInt64
+}
+
 /// 删除某路径的安全评估（来自 Rust cleaner::assess）。
 struct DiskDeleteAssessment {
     let risk: UInt32          // 1安全 2审阅 3危险
@@ -681,6 +692,20 @@ enum TraceCore {
         out.reserveCapacity(Int(n))
         for i in 0..<n { out.append(c.child_name(i).toString()) }
         return out
+    }
+
+    /// 读取某路径的基础信息（按需 stat，实时最新）：名称/扩展名/大小/创建/修改时间。
+    static func fileInfo(_ path: String) -> FileDetail {
+        let f = disk_file_info(path)
+        return FileDetail(
+            exists: f.info_exists(),
+            name: f.info_name().toString(),
+            ext: f.info_extension().toString(),
+            isDir: f.info_is_dir(),
+            sizeBytes: f.info_size_bytes(),
+            createdSecs: f.info_created_secs(),
+            modifiedSecs: f.info_modified_secs()
+        )
     }
 
     /// 评估某路径的删除风险（分级 + 解释 + 是否受保护/需确认）。纯逻辑，很快。

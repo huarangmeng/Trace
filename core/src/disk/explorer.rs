@@ -282,10 +282,11 @@ fn list_dir_impl(dir: &Path, cancel: Option<Arc<AtomicBool>>) -> Option<Vec<DirE
             size,
             dev,
             ino,
+            nlink,
         } = event
         {
-            // 同一 inode 只计一次（hardlink / APFS clone）。
-            if ino != 0 && !seen.insert((dev, ino)) {
+            // 同一 inode 只计一次（hardlink / APFS clone）；只记忆 nlink>1 者（低内存）。
+            if ino != 0 && nlink > 1 && !seen.insert((dev, ino)) {
                 return;
             }
             let rel = match path.strip_prefix(dir) {
@@ -344,9 +345,10 @@ pub fn list_dir_streaming(
             size,
             dev,
             ino,
+            nlink,
         } = event
         {
-            if ino != 0 && !seen.insert((dev, ino)) {
+            if ino != 0 && nlink > 1 && !seen.insert((dev, ino)) {
                 return;
             }
             let rel = match path.strip_prefix(dir) {

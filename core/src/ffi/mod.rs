@@ -152,6 +152,22 @@ mod ffi {
         fn disk_delete(path: &str, confirm: bool) -> u32;
     }
 
+    // 单个文件/目录的基础信息（按需 stat 一次，实时最新）。供磁盘浏览器点开
+    // 文件时展示"文件名/扩展名/创建时间/修改时间/大小"，辅助删除决策。
+    // 时间为 Unix 秒，取不到为 0；exists=false 表示路径已不存在。
+    extern "Rust" {
+        type DiskFileInfo;
+
+        fn disk_file_info(path: &str) -> DiskFileInfo;
+        fn info_exists(&self) -> bool;
+        fn info_name(&self) -> String;
+        fn info_extension(&self) -> String;
+        fn info_is_dir(&self) -> bool;
+        fn info_size_bytes(&self) -> u64;
+        fn info_created_secs(&self) -> u64;
+        fn info_modified_secs(&self) -> u64;
+    }
+
     // 大文件结果（opaque），已按体积降序、top-N 有界。
     extern "Rust" {
         type LargeFilesResult;
@@ -673,6 +689,98 @@ impl DiskAssessment {
 fn disk_assess(path: &str) -> DiskAssessment {
     DiskAssessment {
         inner: assess(&PathBuf::from(path)),
+    }
+}
+
+// 单个路径的基础信息：按需 stat 一次，实时最新。文件大小用 blocks*512（与
+// 磁盘浏览器占用口径一致）；目录不在此算子树合计（0，避免误开销）。
+pub struct DiskFileInfo {
+    exists: bool,
+    name: String,
+    extension: String,
+    is_dir: bool,
+    size_bytes: u64,
+    created_secs: u64,
+    modified_secs: u64,
+}
+
+impl DiskFileInfo {
+    fn info_exists(&self) -> bool {
+        self.exists
+    }
+    fn info_name(&self) -> String {
+        self.name.clone()
+    }
+    fn info_extension(&self) -> String {
+        self.extension.clone()
+    }
+    fn info_is_dir(&self) -> bool {
+        self.is_dir
+    }
+    fn info_size_bytes(&self) -> u64 {
+        self.size_bytes
+    }
+    fn info_created_secs(&self) -> u64 {
+        self.created_secs
+    }
+    fn info_modified_secs(&self) -> u64 {
+        self.modified_secs
+    }
+}
+
+fn disk_file_info(path: &str) -> DiskFileInfo {
+    use std::os::unix::fs::MetadataExt;
+    use std::time::UNIX_EPOCH;
+
+    let p = PathBuf::from(path);
+    let name = p
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    // 扩展名：仅对文件有意义；无扩展名为空串。
+    let extension = p
+        .extension()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+
+    // 用 symlink_metadata：不跟随符号链接，取该项自身信息。
+    let meta = match std::fs::symlink_metadata(&p) {
+        Ok(m) => m,
+        Err(_) => {
+            return DiskFileInfo {
+                exists: false,
+                name,
+                extension,
+                is_dir: false,
+                size_bytes: 0,
+                created_secs: 0,
+                modified_secs: 0,
+            }
+        }
+    };
+
+    let to_secs = |t: std::io::Result<std::time::SystemTime>| -> u64 {
+        t.ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+    };
+    let is_dir = meta.is_dir();
+    // 文件占用用 blocks*512（真实磁盘占用）；目录自身仅其目录项开销。
+    let size_bytes = if is_dir {
+        0
+    } else {
+        meta.blocks() * 512
+    };
+
+    DiskFileInfo {
+        exists: true,
+        name,
+        extension,
+        is_dir,
+        size_bytes,
+        created_secs: to_secs(meta.created()),
+        modified_secs: to_secs(meta.modified()),
     }
 }
 

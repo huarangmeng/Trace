@@ -49,13 +49,14 @@ pub fn find_duplicates(config: &ScanConfig, min_size: u64) -> Vec<DuplicateGroup
             size,
             dev,
             ino,
+            nlink,
         } = event
         {
             if size < min_size {
                 return;
             }
-            if ino != 0 && !seen.insert((dev, ino)) {
-                return; // hardlink/clone 不算重复
+            if ino != 0 && nlink > 1 && !seen.insert((dev, ino)) {
+                return; // hardlink/clone 不算重复（只记忆 nlink>1 者，低内存）
             }
             by_size.entry(size).or_default().push(path);
         }

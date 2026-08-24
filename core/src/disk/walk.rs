@@ -21,12 +21,16 @@ use super::model::ScanConfig;
 
 /// 遍历过程中产出的一个事件。刻意小：只有路径 + 关键元信息。
 pub(crate) enum WalkEvent {
-    /// 一个文件：路径、实际磁盘占用（blocks*512）、设备号、inode。
+    /// 一个文件：路径、实际磁盘占用（blocks*512）、设备号、inode、硬链接数。
+    ///
+    /// `nlink` 让消费者只对**可能被硬链接**（nlink > 1）的 inode 做去重记忆，
+    /// 从而使去重集大小与"硬链接文件数"相关、与全盘文件总数解耦（低内存硬指标）。
     File {
         path: PathBuf,
         size: u64,
         dev: u64,
         ino: u64,
+        nlink: u64,
     },
     /// 进入了一个目录（用于计数）。
     Dir,
@@ -232,6 +236,7 @@ fn process_dir(
                 size: meta.blocks() * 512,
                 dev: meta.dev(),
                 ino: meta.ino(),
+                nlink: meta.nlink(),
             });
         }
         // 符号链接本身不计体积（忽略）。

@@ -57,13 +57,14 @@ pub fn find_large_files(config: &ScanConfig, top_n: usize, min_size: u64) -> Vec
             size,
             dev,
             ino,
+            nlink,
         } = event
         {
             if size < min_size {
                 return;
             }
-            // 同一 inode 只上榜一次（hardlink/clone）。
-            if ino != 0 && !seen.insert((dev, ino)) {
+            // 同一 inode 只上榜一次（hardlink/clone）；只记忆 nlink>1 者（低内存）。
+            if ino != 0 && nlink > 1 && !seen.insert((dev, ino)) {
                 return;
             }
             if heap.len() < top_n {

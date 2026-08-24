@@ -438,6 +438,25 @@ final class DiskExplorerModel: ObservableObject {
         }
     }
 
+    /// 删除单个路径（文件信息面板的「删除此文件」）：走同一安全链路，完成后刷新当前层。
+    func deleteOne(path target: String, confirm: Bool) {
+        activeScan?.cancel()
+        activeScan = nil
+        generation += 1
+        isSizing = false
+        showingCached = false
+        deleting = true
+        let currentPath = path
+        Task {
+            let summary = await Self.runDelete([target], confirm: confirm)
+            self.cache.invalidateAffected(by: [target, currentPath])
+            self.selectedRoots.remove(target)
+            self.deleting = false
+            self.enter(currentPath)
+            self.lastMessage = summary
+        }
+    }
+
     /// 选择里是否有需要二次确认（危险/受保护）的根——决定是否弹确认框。
     func selectionNeedsConfirm() async -> Bool {
         let targets = Array(selectedRoots)
@@ -513,6 +532,8 @@ struct DiskExplorerView: View {
 
     @State private var showDeleteConfirm = false
     @State private var showFilters = false
+    /// 点开某文件查看基础信息（辅助删除决策）。nil 表示未打开。
+    @State private var detailEntry: DirEntryInfo? = nil
 
     init(root: String = NSHomeDirectory(), onClose: @escaping () -> Void) {
         _model = StateObject(wrappedValue: DiskExplorerModel(root: root))
@@ -520,6 +541,7 @@ struct DiskExplorerView: View {
     }
 
     var body: some View {
+        ZStack {
         VStack(spacing: 0) {
             header
             Divider()
@@ -555,6 +577,21 @@ struct DiskExplorerView: View {
         } message: {
             Text("含危险或受保护项，且目录将按整棵子树删除。受保护的系统/账户目录会被自动跳过，其余按安全链路删除，操作不可撤销。")
         }
+
+            // 文件信息面板：同窗口内覆盖层呈现（菜单栏 popover 里不能用 .sheet，
+            // 否则「关闭」会连整个 popover 一起收起）。「关闭」仅撤下本层。
+            if let entry = detailEntry {
+                Color.black.opacity(0.25)
+                    .ignoresSafeArea()
+                    .onTapGesture { detailEntry = nil }
+                FileInfoView(entry: entry, onClose: { detailEntry = nil }) { confirm in
+                    model.deleteOne(path: entry.path, confirm: confirm)
+                    detailEntry = nil
+                }
+                .transition(.opacity.combined(with: .scale(scale: 0.97)))
+            }
+        }
+        .animation(.easeInOut(duration: 0.2), value: detailEntry?.id)
     }
 
     private var header: some View {
@@ -719,7 +756,12 @@ struct DiskExplorerView: View {
                             entry: entry,
                             selection: model.selectionState(of: entry),
                             onToggle: { model.toggle(entry) },
-                            onOpen: { if entry.isDir { model.enter(entry.path) } }
+                            onOpen: {
+                                // 目录下钻；文件点开基础信息面板（辅助删除决策）。
+                                if entry.isDir { model.enter(entry.path) }
+                                else { detailEntry = entry }
+                            },
+                            onInfo: { detailEntry = entry }
                         )
                         .transition(.asymmetric(
                             insertion: .opacity.combined(with: .move(edge: .top)),
@@ -850,6 +892,8 @@ struct DiskEntryRow: View {
     let selection: EntrySelection
     let onToggle: () -> Void
     let onOpen: () -> Void
+    /// 点信息图标查看基础信息（文件名/扩展名/大小/创建·修改时间）。
+    let onInfo: () -> Void
 
     // 三态勾选框图标：全选 √ / 半选 − / 未选 空。
     private var checkboxIcon: String {
@@ -880,7 +924,7 @@ struct DiskEntryRow: View {
             .buttonStyle(.plain)
             .help(selection == .partial ? "部分选中：点击可整体选中此目录" : "")
 
-            Button(action: entry.isDir ? onOpen : onToggle) {
+            Button(action: onOpen) {
                 HStack(spacing: 10) {
                     Image(systemName: entry.isDir ? "folder.fill" : entry.category.icon)
                         .foregroundStyle(entry.isDir ? Color.accentColor : .secondary)
@@ -932,6 +976,17 @@ struct DiskEntryRow: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+
+            // 文件：额外的信息按钮，点开基础信息面板（目录靠上面的下钻箭头）。
+            if !entry.isDir {
+                Button(action: onInfo) {
+                    Image(systemName: "info.circle")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .help("查看文件信息")
+            }
         }
         .padding(.vertical, 5)
         .padding(.horizontal, 8)
@@ -985,4 +1040,167 @@ struct ShimmerCapsule: View {
         }
         .clipShape(Capsule())
     }
+}
+
+/// 文件基础信息面板：点开某文件后展示名称/扩展名/类型/大小/创建·修改时间 +
+/// 删除风险与解释（复用 rules），辅助用户判断"要不要删"。数据按需实时 stat。
+struct FileInfoView: View {
+    let entry: DirEntryInfo
+    let onClose: () -> Void
+    /// 删除此文件：confirm=true 表示已获危险项二次确认。
+    let onDelete: (_ confirm: Bool) -> Void
+
+    @State private var info: FileDetail? = nil
+    @State private var assessment: DiskDeleteAssessment? = nil
+    @State private var loading = true
+    @State private var showDeleteConfirm = false
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text("文件信息").font(.headline)
+                Spacer()
+                Button("关闭", action: onClose).buttonStyle(.borderless)
+            }
+            .padding(.horizontal, 16).padding(.vertical, 12)
+            Divider()
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    // 标题：图标 + 名称
+                    HStack(spacing: 10) {
+                        Image(systemName: entry.isDir ? "folder.fill" : entry.category.icon)
+                            .font(.title2)
+                            .foregroundStyle(entry.isDir ? Color.accentColor : .secondary)
+                        Text(info?.name ?? entry.name)
+                            .font(.headline)
+                            .lineLimit(2).truncationMode(.middle)
+                    }
+
+                    if loading {
+                        ProgressView().frame(maxWidth: .infinity).padding(.vertical, 8)
+                    } else if let info, !info.exists {
+                        Text("文件已不存在").font(.subheadline).foregroundStyle(.secondary)
+                    } else if let info {
+                        VStack(spacing: 0) {
+                            infoRow("类型", info.isDir ? "文件夹" : entry.category.label)
+                            Divider()
+                            infoRow("扩展名", info.ext.isEmpty ? "—" : ".\(info.ext)")
+                            Divider()
+                            infoRow("大小", info.isDir ? "\(entry.fileCount) 项" : humanBytes(info.sizeBytes))
+                            Divider()
+                            infoRow("创建时间", absoluteTime(info.createdSecs))
+                            Divider()
+                            infoRow("修改时间", absoluteTime(info.modifiedSecs))
+                        }
+                        .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 10))
+                    }
+
+                    // 完整路径
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("路径").font(.caption).foregroundStyle(.secondary)
+                        Text(entry.path)
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    // 删除风险与解释（rules）
+                    if let a = assessment {
+                        HStack(alignment: .top, spacing: 8) {
+                            RiskBadge(risk: a.risk, label: a.riskLabel, color: riskColor(a.risk))
+                            Text(a.explanation)
+                                .font(.caption).foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .padding(10)
+                        .background(riskColor(a.risk).opacity(0.10), in: RoundedRectangle(cornerRadius: 10))
+                    }
+
+                    HStack(spacing: 8) {
+                        Button {
+                            NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: entry.path)])
+                        } label: {
+                            Label("在 Finder 中显示", systemImage: "folder")
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+
+                        Spacer()
+
+                        Button(role: .destructive) {
+                            // 危险/受保护项二次确认；否则直接删。受保护项 Rust 侧仍会拒绝。
+                            if assessment?.requiresConfirm ?? true {
+                                showDeleteConfirm = true
+                            } else {
+                                onDelete(false)
+                            }
+                        } label: {
+                            Label("删除此文件", systemImage: "trash")
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .tint(.red)
+                        .disabled(!(info?.exists ?? false))
+                    }
+                }
+                .padding(16)
+            }
+        }
+        .frame(width: 360)
+        .frame(minHeight: 360, maxHeight: 520)
+        // 作为覆盖层呈现，需自带不透明背景 + 圆角 + 阴影。
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
+        .clipShape(RoundedRectangle(cornerRadius: 14))
+        .shadow(color: .black.opacity(0.25), radius: 20, y: 8)
+        .padding(20)
+        .confirmationDialog(
+            "删除「\(entry.name)」？",
+            isPresented: $showDeleteConfirm,
+            titleVisibility: .visible
+        ) {
+            Button("删除", role: .destructive) { onDelete(true) }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text(assessment?.explanation ?? "此操作不可撤销。")
+        }
+        .onAppear {
+            let path = entry.path
+            Task {
+                let f = await Task.detached(priority: .userInitiated) { TraceCore.fileInfo(path) }.value
+                let a = await Task.detached(priority: .userInitiated) { TraceCore.assessDelete(path) }.value
+                self.info = f
+                self.assessment = a
+                self.loading = false
+            }
+        }
+    }
+
+    private func infoRow(_ label: String, _ value: String) -> some View {
+        HStack {
+            Text(label).font(.subheadline).foregroundStyle(.secondary)
+            Spacer()
+            Text(value).font(.subheadline).monospacedDigit()
+                .lineLimit(1).truncationMode(.middle)
+        }
+        .padding(.horizontal, 12).padding(.vertical, 9)
+    }
+
+    private func riskColor(_ risk: UInt32) -> Color {
+        switch risk {
+        case 1: return .green
+        case 2: return .orange
+        case 3: return .red
+        default: return .gray
+        }
+    }
+}
+
+/// Unix 秒 → 绝对本地时间字符串（"2026-08-24 14:16"）。0 视为未知。
+func absoluteTime(_ secs: UInt64) -> String {
+    guard secs > 0 else { return "—" }
+    let df = DateFormatter()
+    df.dateFormat = "yyyy-MM-dd HH:mm"
+    return df.string(from: Date(timeIntervalSince1970: TimeInterval(secs)))
 }
