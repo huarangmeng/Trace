@@ -5,6 +5,8 @@ import SwiftUI
 
 struct GrowthSection: View {
     @ObservedObject var model: PanelModel
+    /// 点击某条归因时回调：把对应路径交给上层跳转到磁盘浏览器。
+    var onOpenPath: (String) -> Void = { _ in }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -74,7 +76,13 @@ struct GrowthSection: View {
             .padding(.vertical, 8)
         } else {
             ForEach(rankedTop) { item in
-                GrowthRow(item: item, maxDelta: maxDelta)
+                Button {
+                    onOpenPath(item.path)
+                } label: {
+                    GrowthRow(item: item, maxDelta: maxDelta)
+                }
+                .buttonStyle(.plain)
+                .help("在磁盘浏览器中打开 \(item.path)")
             }
         }
     }
@@ -104,6 +112,9 @@ struct GrowthRow: View {
                     .font(.system(.subheadline, design: .rounded).weight(.semibold))
                     .foregroundStyle(.orange)
                     .monospacedDigit()
+                Image(systemName: "chevron.right")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
             }
             // 相对最大增长的占比条，直观看出谁涨最多。
             GeometryReader { geo in
@@ -119,6 +130,7 @@ struct GrowthRow: View {
                 .lineLimit(1).truncationMode(.middle)
         }
         .padding(.vertical, 2)
+        .contentShape(Rectangle())
     }
 
     private var ratio: CGFloat {

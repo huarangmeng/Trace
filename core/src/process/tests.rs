@@ -2,7 +2,8 @@
 
 use super::classification::{classify, is_probably_idle, ProcKind};
 use super::sys::RawProc;
-use super::{assess_terminate, TerminateRisk, DEFAULT_IDLE_THRESHOLD_SECS};
+use super::{assess_terminate, Process, ProcessTree, TerminateRisk, DEFAULT_IDLE_THRESHOLD_SECS};
+use std::collections::HashMap;
 
 fn raw(path: &str, name: &str) -> RawProc {
     RawProc {
@@ -12,6 +13,32 @@ fn raw(path: &str, name: &str) -> RawProc {
         path: path.to_string(),
         rss: 0,
         start_secs: 0,
+    }
+}
+
+/// 用 (pid, ppid) 列表构造一棵最小进程树，供 app_root 归并测试。
+fn tree(edges: &[(i32, i32)]) -> ProcessTree {
+    let procs: Vec<Process> = edges
+        .iter()
+        .map(|&(pid, ppid)| Process {
+            pid,
+            ppid,
+            name: format!("p{pid}"),
+            path: String::new(),
+            rss: 0,
+            kind: ProcKind::Other,
+            uptime_secs: 0,
+            children: Vec::new(),
+        })
+        .collect();
+    let mut index = HashMap::new();
+    for (i, p) in procs.iter().enumerate() {
+        index.insert(p.pid, i);
+    }
+    ProcessTree {
+        procs,
+        index,
+        roots: Vec::new(),
     }
 }
 
@@ -94,4 +121,36 @@ fn unknown_process_is_dangerous_and_needs_confirm() {
     let a = assess_terminate(ProcKind::Other, 99999);
     assert_eq!(a.risk, TerminateRisk::Dangerous);
     assert!(a.requires_confirm());
+}
+
+#[test]
+fn app_root_groups_children_under_top_app() {
+    // launchd(1) → app(100) → helper(200) → renderer(300)
+    let t = tree(&[(100, 1), (200, 100), (300, 200)]);
+    // 所有后代都归并到顶层 app 100。
+    assert_eq!(t.app_root_pid(300), 100);
+    assert_eq!(t.app_root_pid(200), 100);
+    assert_eq!(t.app_root_pid(100), 100);
+}
+
+#[test]
+fn app_root_of_top_level_is_itself() {
+    let t = tree(&[(100, 1)]);
+    assert_eq!(t.app_root_pid(100), 100);
+}
+
+#[test]
+fn app_root_stops_when_parent_missing() {
+    // 父进程 999 不在快照内：child 500 自己即为根。
+    let t = tree(&[(500, 999)]);
+    assert_eq!(t.app_root_pid(500), 500);
+}
+
+#[test]
+fn app_root_survives_cyclic_ppid() {
+    // 异常：两进程互为父子形成环，不能死循环。
+    let t = tree(&[(10, 11), (11, 10)]);
+    // 有界遍历后返回某个 pid，不 panic / 不挂起。
+    let r = t.app_root_pid(10);
+    assert!(r == 10 || r == 11);
 }

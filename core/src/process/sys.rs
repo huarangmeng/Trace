@@ -7,34 +7,41 @@ use std::mem;
 
 // libproc 常量（见 <libproc.h>, <sys/proc_info.h>）。
 const PROC_ALL_PIDS: u32 = 1;
-const PROC_PIDTASKINFO: i32 = 4;
 const PROC_PIDTBSDINFO: i32 = 3;
 const PROC_PIDPATHINFO_MAXSIZE: usize = 4096;
 const MAXCOMLEN: usize = 16;
 
-// proc_taskinfo（PROC_PIDTASKINFO）：资源用量。
+// proc_pid_rusage 的 flavor（见 <sys/resource.h>）：取到含 ri_phys_footprint 的版本。
+const RUSAGE_FLAVOR: i32 = 2;
+
+// 进程资源用量（见 <sys/resource.h> rusage_info_v2）：我们只关心 ri_phys_footprint
+// ——进程实际占用的物理内存足迹（含被压缩的内存），与活动监视器「内存」列一致，
+// 比 RSS 更真实地反映进程造成的内存压力。字段顺序必须与头文件严格一致，取到
+// ri_phys_footprint 即可（后续字段本结构未列全，因 proc_pid_rusage 按 flavor
+// 决定写入长度，只要缓冲区够大）。
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
 #[allow(dead_code)]
-struct ProcTaskInfo {
-    pti_virtual_size: u64,
-    pti_resident_size: u64,
-    pti_total_user: u64,
-    pti_total_system: u64,
-    pti_threads_user: u64,
-    pti_threads_system: u64,
-    pti_policy: i32,
-    pti_faults: i32,
-    pti_pageins: i32,
-    pti_cow_faults: i32,
-    pti_messages_sent: i32,
-    pti_messages_received: i32,
-    pti_syscalls_mach: i32,
-    pti_syscalls_unix: i32,
-    pti_csw: i32,
-    pti_threadnum: i32,
-    pti_numrunning: i32,
-    pti_priority: i32,
+struct RUsageInfo {
+    ri_uuid: [u8; 16],
+    ri_user_time: u64,
+    ri_system_time: u64,
+    ri_pkg_idle_wkups: u64,
+    ri_interrupt_wkups: u64,
+    ri_pageins: u64,
+    ri_wired_size: u64,
+    ri_resident_size: u64,
+    ri_phys_footprint: u64,
+    ri_proc_start_abstime: u64,
+    ri_proc_exit_abstime: u64,
+    ri_child_user_time: u64,
+    ri_child_system_time: u64,
+    ri_child_pkg_idle_wkups: u64,
+    ri_child_interrupt_wkups: u64,
+    ri_child_pageins: u64,
+    ri_child_elapsed_abstime: u64,
+    ri_diskio_bytesread: u64,
+    ri_diskio_byteswritten: u64,
 }
 
 // proc_bsdinfo（PROC_PIDTBSDINFO）：身份/父子/启动时间。
@@ -81,6 +88,8 @@ extern "C" {
         buffersize: i32,
     ) -> i32;
     fn proc_pidpath(pid: i32, buffer: *mut std::os::raw::c_void, buffersize: u32) -> i32;
+    // 进程资源用量（含物理内存足迹）：成功返回 0。
+    fn proc_pid_rusage(pid: i32, flavor: i32, buffer: *mut std::os::raw::c_void) -> i32;
     // 发送信号：成功返回 0，失败返回 -1（errno 记录原因）。
     fn kill(pid: i32, sig: i32) -> i32;
 }
@@ -165,7 +174,6 @@ fn all_pids() -> Vec<i32> {
 /// 取单个进程信息。
 fn proc_info(pid: i32) -> Option<RawProc> {
     let bsd = pid_bsdinfo(pid)?;
-    let task = pid_taskinfo(pid); // 可能失败（权限），rss 回退 0
 
     let name = cstr_field(&bsd.pbi_name)
         .filter(|s| !s.is_empty())
@@ -177,7 +185,8 @@ fn proc_info(pid: i32) -> Option<RawProc> {
         ppid: bsd.pbi_ppid as i32,
         name,
         path: pid_path(pid).unwrap_or_default(),
-        rss: task.map(|t| t.pti_resident_size).unwrap_or(0),
+        // 物理内存足迹（含被压缩内存），与活动监视器一致；取不到（权限）回退 0。
+        rss: pid_phys_footprint(pid).unwrap_or(0),
         start_secs: bsd.pbi_start_tvsec,
     })
 }
@@ -195,13 +204,13 @@ fn pid_bsdinfo(pid: i32) -> Option<ProcBsdInfo> {
     }
 }
 
-fn pid_taskinfo(pid: i32) -> Option<ProcTaskInfo> {
+/// 进程物理内存足迹（ri_phys_footprint，字节）。proc_pid_rusage 成功返回 0。
+fn pid_phys_footprint(pid: i32) -> Option<u64> {
     unsafe {
-        let mut info = ProcTaskInfo::default();
-        let sz = mem::size_of::<ProcTaskInfo>() as i32;
-        let got = proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &mut info as *mut _ as *mut _, sz);
-        if got == sz {
-            Some(info)
+        let mut info = RUsageInfo::default();
+        let rc = proc_pid_rusage(pid, RUSAGE_FLAVOR, &mut info as *mut _ as *mut _);
+        if rc == 0 {
+            Some(info.ri_phys_footprint)
         } else {
             None
         }

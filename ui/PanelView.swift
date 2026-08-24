@@ -166,15 +166,16 @@ final class PanelModel: ObservableObject {
 /// 弹出面板：顶部品牌 + 三数字概览 + 清理入口。点 Disk 进入磁盘浏览器。
 struct PanelView: View {
     @StateObject private var model = PanelModel()
-    /// 是否处于磁盘浏览器页（点 Disk 进入，返回回到概览）。
-    @State private var showingDiskExplorer = false
+    /// 进入磁盘浏览器时的起点路径（点 Disk 或增长归因行进入，返回回到概览）。
+    /// nil 表示当前在概览页；非 nil 时展示以该路径为根的磁盘浏览器。
+    @State private var diskExplorerRoot: String? = nil
     /// 是否处于内存详情页（点 Memory 进入，返回回到概览）。
     @State private var showingMemoryDetail = false
 
     var body: some View {
-        if showingDiskExplorer {
-            DiskExplorerView(root: NSHomeDirectory()) {
-                showingDiskExplorer = false
+        if let root = diskExplorerRoot {
+            DiskExplorerView(root: root) {
+                diskExplorerRoot = nil
             }
         } else if showingMemoryDetail {
             MemoryDetailView {
@@ -199,10 +200,13 @@ struct PanelView: View {
                     StatRow(memory: model.memory, disk: model.disk, loading: model.loadingMemory, onOpenMemory: {
                         showingMemoryDetail = true
                     }) {
-                        showingDiskExplorer = true
+                        diskExplorerRoot = NSHomeDirectory()
                     }
                     Divider()
-                    GrowthSection(model: model)
+                    GrowthSection(model: model) { path in
+                        // 点击某条增长归因：直接跳到该目录的磁盘浏览器下钻。
+                        diskExplorerRoot = path
+                    }
                     Divider()
                     CleanupSection(model: model)
                 }

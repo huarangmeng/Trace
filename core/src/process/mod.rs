@@ -219,6 +219,30 @@ impl ProcessTree {
         self.index.get(&pid).map(|&i| &self.procs[i])
     }
 
+    /// 解析某进程的「应用根」pid：沿 ppid 向上走，直到父进程是 launchd（pid<=1）
+    /// 或父进程不在本快照内，返回那个最顶层的祖先 pid。
+    ///
+    /// 用途：把一个应用（如 Codex / Trae）自己 fork 出的一大堆子进程
+    /// （常见于 Electron 的 Helper (Renderer) 等）归并到同一个根下，让用户
+    /// 一眼看出「是哪个应用创建了一堆进程、合计吃了多少内存」。
+    ///
+    /// 防御环：最多向上走 procs.len() 步，避免异常 ppid 造成死循环。
+    pub fn app_root_pid(&self, pid: i32) -> i32 {
+        let mut cur = pid;
+        for _ in 0..self.procs.len() {
+            let p = match self.get(cur) {
+                Some(p) => p,
+                None => return cur,
+            };
+            // 到达顶层：父是 launchd/内核，或父不在快照内。
+            if p.ppid <= 1 || !self.index.contains_key(&p.ppid) {
+                return cur;
+            }
+            cur = p.ppid;
+        }
+        cur
+    }
+
     /// 按类别聚合：返回 (类别, 进程数, 总 rss)。用于"Gradle Daemon 3 个 / 共 10.8GB"。
     pub fn aggregate_by_kind(&self) -> Vec<(ProcKind, u32, u64)> {
         let mut map: HashMap<u32, (ProcKind, u32, u64)> = HashMap::new();

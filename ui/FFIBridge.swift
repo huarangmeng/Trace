@@ -88,6 +88,8 @@ struct ProcInfo: Identifiable {
     let kindCode: UInt32
     let kindLabel: String
     let isIdle: Bool
+    /// 该进程归并到的「应用根」pid（沿 ppid 向上）。用于按应用分组。
+    let appRootPid: Int32
     /// 终止风险：1安全 2审阅 3危险。
     let termRisk: UInt32
     let termRequiresConfirm: Bool
@@ -154,6 +156,7 @@ final class ProcessSession: @unchecked Sendable {
                 kindCode: handle.proc_kind_code(i),
                 kindLabel: handle.proc_kind_label(i).toString(),
                 isIdle: handle.proc_is_idle(i, TraceCore.idleThresholdSecs),
+                appRootPid: handle.proc_app_root_pid(i),
                 termRisk: handle.proc_term_risk(i),
                 termRequiresConfirm: handle.proc_term_requires_confirm(i),
                 termExplanation: handle.proc_term_explanation(i).toString()

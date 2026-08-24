@@ -211,6 +211,9 @@ mod ffi {
         fn proc_kind_code(&self, i: u32) -> u32;
         fn proc_kind_label(&self, i: u32) -> String;
         fn proc_is_idle(&self, i: u32, idle_threshold_secs: u64) -> bool;
+        // 该进程的「应用根」pid：沿 ppid 向上归并（把一个应用 fork 的一堆
+        // 子进程聚到同一个顶层 app 下）。Swift 据此分组展示 + 组级选择。
+        fn proc_app_root_pid(&self, i: u32) -> i32;
         // 终止某进程前的安全评估（按下标）：分级 + 是否需确认 + 解释。
         // risk：1=safe,2=review,3=dangerous。
         fn proc_term_risk(&self, i: u32) -> u32;
@@ -828,6 +831,13 @@ impl ProcessSnapshot {
             .get(i as usize)
             .map(|p| crate::process::is_probably_idle(p.kind, p.uptime_secs, idle_threshold_secs))
             .unwrap_or(false)
+    }
+    fn proc_app_root_pid(&self, i: u32) -> i32 {
+        self.tree
+            .procs
+            .get(i as usize)
+            .map(|p| self.tree.app_root_pid(p.pid))
+            .unwrap_or(0)
     }
 
     fn proc_term_risk(&self, i: u32) -> u32 {

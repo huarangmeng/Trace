@@ -2,9 +2,24 @@ import SwiftUI
 
 // 内存详情页：点概览「内存」卡片进入，回答"为什么内存满了"（product-design §4）。
 //
-// 分层（AGENTS.md §5）：判断/分级/终止全在 Rust Core，本视图只展示与转发用户操作。
-// 选择模型对齐磁盘浏览器：逐行勾选 + 全选 + 底部合计 + 终止走安全链路（分级 + 确认）。
+// 分层（AGENTS.md §5）：判断/分级/归并/终止全在 Rust Core，本视图只展示与转发操作。
+// 进程按「应用根」分组（Rust proc_app_root_pid 归并 ppid 链），让用户一眼看出
+// 是哪个应用（如 Codex/Trae）fork 了一堆子进程、合计吃了多少内存。
+// 选择模型对齐磁盘浏览器：行/组勾选（组为三态）+ 全选 + 底部合计 + 终止走安全链路。
 // 终止落在"读取列表时那一份进程快照"上（同一 ProcessSession handle），保证 pid 语义一致。
+
+/// 按「应用根」聚合的一组进程：根进程名 + 成员（按内存降序）+ 合计内存。
+struct ProcGroup: Identifiable {
+    let id: Int32          // 应用根 pid
+    let appName: String
+    let members: [ProcInfo]
+    var totalBytes: UInt64 { members.reduce(0) { $0 + $1.rss } }
+    var count: Int { members.count }
+    /// 组内疑似空闲进程数（组头「空闲 N」徽标）。
+    var idleCount: Int { members.reduce(0) { $0 + ($1.isIdle ? 1 : 0) } }
+    /// 组内危险（终止需二次确认）进程数（组头「危险 N」徽标）。
+    var dangerousCount: Int { members.reduce(0) { $0 + ($1.termRequiresConfirm ? 1 : 0) } }
+}
 
 /// 内存详情的共享状态。所有取数在后台线程，主线程只更新 @Published。
 @MainActor
@@ -17,6 +32,8 @@ final class MemoryDetailModel: ObservableObject {
 
     /// 已勾选的进程 pid 集合。
     @Published var selectedPids: Set<Int32> = []
+    /// 已展开的分组（应用根 pid）。默认收起，突出"哪个应用一堆进程"的结论。
+    @Published var expandedGroups: Set<Int32> = []
 
     /// 当前进程快照会话：列表与终止共用它，保证 pid 语义一致。
     private var session: ProcessSession? = nil
@@ -38,6 +55,33 @@ final class MemoryDetailModel: ObservableObject {
             }
             self.loading = false
         }
+    }
+
+    // MARK: 分组
+
+    /// 按应用根分组：组按合计内存降序，组内成员按内存降序。
+    var groups: [ProcGroup] {
+        // 应用根 pid -> 根进程名（若根不在列表则回退用成员名）。
+        let nameByPid = Dictionary(procs.map { ($0.pid, $0.name) }, uniquingKeysWith: { a, _ in a })
+        var buckets: [Int32: [ProcInfo]] = [:]
+        for p in procs { buckets[p.appRootPid, default: []].append(p) }
+
+        var out: [ProcGroup] = []
+        out.reserveCapacity(buckets.count)
+        for (root, var members) in buckets {
+            members.sort { $0.rss > $1.rss }
+            let name = nameByPid[root] ?? members.first?.name ?? "(pid \(root))"
+            out.append(ProcGroup(id: root, appName: name.isEmpty ? "(pid \(root))" : name, members: members))
+        }
+        out.sort { $0.totalBytes > $1.totalBytes }
+        return out
+    }
+
+    func isExpanded(_ groupID: Int32) -> Bool { expandedGroups.contains(groupID) }
+
+    func toggleExpanded(_ groupID: Int32) {
+        if expandedGroups.contains(groupID) { expandedGroups.remove(groupID) }
+        else { expandedGroups.insert(groupID) }
     }
 
     // MARK: 选择
@@ -62,6 +106,24 @@ final class MemoryDetailModel: ObservableObject {
     func toggleSelectAll() {
         if allSelected { selectedPids = [] }
         else { selectedPids = Set(procs.map(\.pid)) }
+    }
+
+    /// 组选择三态：全选 / 部分选 / 未选。
+    func groupSelection(_ group: ProcGroup) -> EntrySelection {
+        let sel = group.members.reduce(0) { $0 + (selectedPids.contains($1.pid) ? 1 : 0) }
+        if sel == 0 { return .none }
+        if sel == group.count { return .full }
+        return .partial
+    }
+
+    /// 勾选/取消整组：已全选则清空该组，否则选中该组全部成员。
+    func toggleGroup(_ group: ProcGroup) {
+        let pids = group.members.map(\.pid)
+        if groupSelection(group) == .full {
+            for p in pids { selectedPids.remove(p) }
+        } else {
+            for p in pids { selectedPids.insert(p) }
+        }
     }
 
     /// 勾选全部疑似空闲 daemon（"终止空闲 Daemon"入口）。
@@ -149,18 +211,22 @@ struct MemoryDetailView: View {
                     if model.procs.isEmpty && model.loading {
                         ProgressView().frame(maxWidth: .infinity).padding(.vertical, 20)
                     } else {
-                        ForEach(model.procs) { proc in
-                            ProcRow(
-                                proc: proc,
-                                selected: model.selectedPids.contains(proc.pid)
-                            ) {
-                                model.toggle(proc.pid)
-                            }
+                        ForEach(model.groups) { group in
+                            ProcGroupSection(
+                                group: group,
+                                selection: model.groupSelection(group),
+                                expanded: model.isExpanded(group.id),
+                                isSelected: { model.selectedPids.contains($0) },
+                                onToggleGroup: { model.toggleGroup(group) },
+                                onToggleExpand: { model.toggleExpanded(group.id) },
+                                onToggleMember: { model.toggle($0) }
+                            )
                         }
                     }
                 }
                 .padding(14)
                 .animation(.easeInOut(duration: 0.28), value: model.procs.map(\.pid))
+                .animation(.easeInOut(duration: 0.22), value: model.expandedGroups)
             }
             if model.hasSelection {
                 Divider()
@@ -230,7 +296,7 @@ struct MemoryDetailView: View {
 
     private var processHeader: some View {
         HStack {
-            Text("进程（按内存）").font(.headline)
+            Text("进程（按应用）").font(.headline)
             Spacer()
             Button(model.allSelected ? "取消全选" : "全选") {
                 model.toggleSelectAll()
@@ -319,10 +385,118 @@ struct MemorySummaryCard: View {
     }
 }
 
+/// 一个应用分组：组头（三态勾选 + 应用名 + 进程数 + 合计内存 + 展开箭头），
+/// 展开后列出成员进程行（缩进）。组头勾选联动整组，成员可单独勾选。
+struct ProcGroupSection: View {
+    let group: ProcGroup
+    let selection: EntrySelection
+    let expanded: Bool
+    let isSelected: (Int32) -> Bool
+    let onToggleGroup: () -> Void
+    let onToggleExpand: () -> Void
+    let onToggleMember: (Int32) -> Void
+
+    var body: some View {
+        VStack(spacing: 0) {
+            groupHeader
+            if expanded {
+                VStack(spacing: 2) {
+                    ForEach(group.members) { proc in
+                        ProcRow(
+                            proc: proc,
+                            selected: isSelected(proc.pid),
+                            indented: true
+                        ) {
+                            onToggleMember(proc.pid)
+                        }
+                    }
+                }
+                .padding(.leading, 22)
+                .padding(.top, 2)
+                .transition(.opacity)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 10))
+    }
+
+    private var groupHeader: some View {
+        HStack(spacing: 10) {
+            Button(action: onToggleGroup) {
+                Image(systemName: checkboxIcon)
+                    .foregroundStyle(selection == .none ? Color.secondary : Color.accentColor)
+                    .font(.body)
+            }
+            .buttonStyle(.plain)
+
+            // 单进程组不显示展开箭头（无成员可下钻）。
+            if group.count > 1 {
+                Button(action: onToggleExpand) {
+                    Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                        .font(.caption).foregroundStyle(.secondary)
+                        .frame(width: 12)
+                }
+                .buttonStyle(.plain)
+            } else {
+                Spacer().frame(width: 12)
+            }
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(group.appName.isEmpty ? "(pid \(group.id))" : group.appName)
+                    .font(.subheadline.weight(.semibold))
+                    .lineLimit(1)
+                HStack(spacing: 6) {
+                    Text("\(group.count) 个进程")
+                        .font(.caption2).foregroundStyle(.secondary)
+                    if group.dangerousCount > 0 {
+                        GroupTag(text: "危险 \(group.dangerousCount)", color: .red)
+                    }
+                    if group.idleCount > 0 {
+                        GroupTag(text: "空闲 \(group.idleCount)", color: .green)
+                    }
+                }
+            }
+
+            Spacer(minLength: 4)
+
+            Text(humanBytes(group.totalBytes))
+                .font(.system(.subheadline, design: .rounded).weight(.semibold))
+                .monospacedDigit()
+        }
+        .contentShape(Rectangle())
+        .onTapGesture { if group.count > 1 { onToggleExpand() } }
+    }
+
+    private var checkboxIcon: String {
+        switch selection {
+        case .full: return "checkmark.square.fill"
+        case .partial: return "minus.square.fill"
+        case .none: return "square"
+        }
+    }
+}
+
+/// 组头聚合小徽标（如「危险 3」「空闲 2」）。
+struct GroupTag: View {
+    let text: String
+    let color: Color
+
+    var body: some View {
+        Text(text)
+            .font(.caption2.weight(.semibold))
+            .padding(.horizontal, 5).padding(.vertical, 1)
+            .background(color.opacity(0.18), in: Capsule())
+            .foregroundStyle(color)
+    }
+}
+
 /// 单个进程行：勾选框 + 名称/分类 + 风险徽标 + 内存。选中态整行浅色高亮。
 struct ProcRow: View {
     let proc: ProcInfo
     let selected: Bool
+    /// 作为分组成员时缩进展示（去掉卡片背景，跟随组容器）。
+    var indented: Bool = false
     let onToggle: () -> Void
 
     var body: some View {
