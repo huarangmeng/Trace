@@ -180,19 +180,32 @@ pub fn list_dir(dir: &Path) -> Vec<DirEntry> {
 }
 
 /// `list_dir` 的可取消版本。取消时返回 `None`，不会暴露不完整结果。
+/// 保留作为无进度回调的简单入口（供测试 / 非流式场景）。
+#[allow(dead_code)]
 pub fn list_dir_cancellable(dir: &Path, cancel: Arc<AtomicBool>) -> Option<Vec<DirEntry>> {
     list_dir_impl(dir, Some(cancel))
 }
 
-fn list_dir_impl(dir: &Path, cancel: Option<Arc<AtomicBool>>) -> Option<Vec<DirEntry>> {
-    // 1) 先用一次 read_dir 建立「当前层」条目集：拿到名字、类型与 mtime，空目录 /
-    //    零字节文件也能出现在列表里。符号链接不计（与 walker 一致）。
+/// 扫描进度快照（供 UI 显示"已统计 N 项 · X GB"）。
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ScanProgress {
+    /// 已累计（去重后）字节数。
+    pub total_bytes: u64,
+    /// 已处理（去重后）文件数。
+    pub files_done: u64,
+}
+
+/// 读取当前层直接子项集合：名字（保持 read_dir 顺序）+ (is_dir, mtime)。
+/// 取消时返回 None。符号链接与特殊文件不计（与 walker 一致）。
+fn read_level(
+    dir: &Path,
+    cancel: Option<&Arc<AtomicBool>>,
+) -> Option<(Vec<OsString>, HashMap<OsString, (bool, u64)>)> {
     let mut order: Vec<OsString> = Vec::new();
-    // name -> (is_dir, modified_secs)
     let mut meta_of: HashMap<OsString, (bool, u64)> = HashMap::new();
     if let Ok(rd) = fs::read_dir(dir) {
         for dent in rd.flatten() {
-            if cancel.as_ref().is_some_and(|c| c.load(Ordering::Acquire)) {
+            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
                 return None;
             }
             let meta = match fs::symlink_metadata(dent.path()) {
@@ -217,6 +230,46 @@ fn list_dir_impl(dir: &Path, cancel: Option<Arc<AtomicBool>>) -> Option<Vec<DirE
             order.push(name);
         }
     }
+    Some((order, meta_of))
+}
+
+/// 把「当前层集合 + 已归并的 buckets」构造成排序好的 DirEntry 列表。
+/// buckets: name -> (size, file_count)。缺省项体积/计数为 0（空目录 / 未统计到）。
+fn build_entries(
+    dir: &Path,
+    order: &[OsString],
+    meta_of: &HashMap<OsString, (bool, u64)>,
+    buckets: &HashMap<OsString, (u64, u64)>,
+) -> Vec<DirEntry> {
+    let mut out: Vec<DirEntry> = Vec::with_capacity(order.len());
+    for name in order {
+        let (is_dir, modified_secs) = meta_of.get(name).copied().unwrap_or((false, 0));
+        let (size, count) = buckets.get(name).copied().unwrap_or((0, 0));
+        let path = dir.join(name);
+        let category = classify(&path, is_dir);
+        out.push(DirEntry {
+            path,
+            is_dir,
+            size_bytes: size,
+            file_count: count,
+            modified_secs,
+            category,
+        });
+    }
+    // 占用降序；同体积时目录在前、再按名称，保证稳定顺序。
+    // UI 需要别的排序维度时在 Swift 侧对本列表重排（数据已全部在手，无需重扫）。
+    out.sort_by(|a, b| {
+        b.size_bytes
+            .cmp(&a.size_bytes)
+            .then_with(|| b.is_dir.cmp(&a.is_dir))
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    out
+}
+
+fn list_dir_impl(dir: &Path, cancel: Option<Arc<AtomicBool>>) -> Option<Vec<DirEntry>> {
+    // 1) 先用一次 read_dir 建立「当前层」条目集。
+    let (order, meta_of) = read_level(dir, cancel.as_ref())?;
 
     // 2) 对 dir 子树做一次流式遍历，把每个（去重后的）文件体积归并到它在当前
     //    层的直接子项上：rel 只有 1 段 → 直接子文件；有多段 → 归入首段子目录。
@@ -261,32 +314,70 @@ fn list_dir_impl(dir: &Path, cancel: Option<Arc<AtomicBool>>) -> Option<Vec<DirE
         return None;
     }
 
-    // 3) 合并：按 read_dir 的条目集产出，体积/计数取自 buckets（缺省 0）。
-    let mut out: Vec<DirEntry> = Vec::with_capacity(order.len());
-    for name in order {
-        let (is_dir, modified_secs) = meta_of.get(&name).copied().unwrap_or((false, 0));
-        let (size, count) = buckets.get(&name).copied().unwrap_or((0, 0));
-        let path = dir.join(&name);
-        let category = classify(&path, is_dir);
-        out.push(DirEntry {
+    // 3) 合并 + 排序。
+    Some(build_entries(dir, &order, &meta_of, &buckets))
+}
+
+/// 流式列举：与 `list_dir_cancellable` 语义相同（占用口径、去重、最终排序），
+/// 但在遍历过程中**周期性**把「当前部分合计 + 进度」通过 `on_partial` 回调交给
+/// 调用方，让 UI 能"边扫边长出来"。回调按事件数节流，避免频繁重排/加锁。
+///
+/// 取消时返回 `None`（不产出不完整的最终结果，但期间的 partial 已回调过）。
+pub fn list_dir_streaming(
+    dir: &Path,
+    cancel: Arc<AtomicBool>,
+    mut on_partial: impl FnMut(Vec<DirEntry>, ScanProgress),
+) -> Option<Vec<DirEntry>> {
+    let (order, meta_of) = read_level(dir, Some(&cancel))?;
+
+    let mut buckets: HashMap<OsString, (u64, u64)> = HashMap::new();
+    let mut seen: HashSet<(u64, u64)> = HashSet::new();
+    let mut progress = ScanProgress::default();
+    // 节流：每处理 N 个文件产出一次部分结果（consume 单线程，无需加锁）。
+    const EMIT_EVERY: u64 = 20_000;
+    let mut since_emit: u64 = 0;
+
+    let cfg = ScanConfig::new(dir.to_path_buf());
+    let mut consume = |event| {
+        if let WalkEvent::File {
             path,
-            is_dir,
-            size_bytes: size,
-            file_count: count,
-            modified_secs,
-            category,
-        });
+            size,
+            dev,
+            ino,
+        } = event
+        {
+            if ino != 0 && !seen.insert((dev, ino)) {
+                return;
+            }
+            let rel = match path.strip_prefix(dir) {
+                Ok(r) => r,
+                Err(_) => return,
+            };
+            let mut comps = rel.components();
+            let first = match comps.next() {
+                Some(c) => c.as_os_str().to_os_string(),
+                None => return,
+            };
+            let e = buckets.entry(first).or_insert((0, 0));
+            e.0 += size;
+            e.1 += 1;
+
+            progress.total_bytes += size;
+            progress.files_done += 1;
+            since_emit += 1;
+            if since_emit >= EMIT_EVERY {
+                since_emit = 0;
+                on_partial(build_entries(dir, &order, &meta_of, &buckets), progress);
+            }
+        }
+    };
+    let cancelled = walk_parallel_cancellable(&cfg, cancel, &mut consume);
+    drop(consume);
+    if cancelled {
+        return None;
     }
 
-    // 占用降序；同体积时目录在前、再按名称，保证稳定顺序。
-    // UI 需要别的排序维度时在 Swift 侧对本列表重排（数据已全部在手，无需重扫）。
-    out.sort_by(|a, b| {
-        b.size_bytes
-            .cmp(&a.size_bytes)
-            .then_with(|| b.is_dir.cmp(&a.is_dir))
-            .then_with(|| a.path.cmp(&b.path))
-    });
-    Some(out)
+    Some(build_entries(dir, &order, &meta_of, &buckets))
 }
 
 /// 「浅扫」：只 `read_dir` **一层**，立即返回本层条目。

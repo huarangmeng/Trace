@@ -117,6 +117,8 @@ final class DiskExplorerModel: ObservableObject {
     @Published private(set) var isSizing = false
     /// 当前显示内容是否来自上一次完整扫描（后台正在刷新）。
     @Published private(set) var showingCached = false
+    /// 流式扫描进度（已累计字节 / 已处理文件数），用于"统计中 N 项 · X"。
+    @Published private(set) var scanProgress = ScanProgressInfo()
     /// 进入某层的代次令牌：下钻/返回/刷新会自增，旧的后台补合计任务据此丢弃结果。
     private var generation = 0
     /// 当前唯一的后台全量扫描；进入新目录会先取消旧句柄，避免重叠抢盘。
@@ -136,6 +138,24 @@ final class DiskExplorerModel: ObservableObject {
     }
 
     var levelTotal: UInt64 { visibleEntries.reduce(0) { $0 + $1.bytes } }
+
+    /// 进度栏文案：有历史时后台"更新中"，首次扫描时显示已累计体积（边扫边涨）。
+    var progressLabel: String {
+        if showingCached { return "更新中" }
+        if scanProgress.bytes > 0 { return "统计中 · \(humanBytes(scanProgress.bytes))" }
+        return "统计中"
+    }
+
+    /// 列表顺序/填充签名：仅在可见项顺序或"已算/未算"状态变化时改变，
+    /// 用作 SwiftUI 动画触发键，让流式重排以动画呈现（不参与渲染开销）。
+    var orderSignature: Int {
+        var hasher = Hasher()
+        for e in visibleEntries {
+            hasher.combine(e.path)
+            hasher.combine(e.sizeComputed)
+        }
+        return hasher.finalize()
+    }
 
     // MARK: 选择判定（父子联动）
 
@@ -275,6 +295,7 @@ final class DiskExplorerModel: ObservableObject {
         path = target
         lastMessage = nil
         isSizing = true
+        scanProgress = ScanProgressInfo()
 
         // 缓存命中：保留上次完整结果，不闪空、不回退为 0 字节占位。
         // 未命中：才走毫秒级浅扫作为首次首屏。
@@ -328,13 +349,27 @@ final class DiskExplorerModel: ObservableObject {
                 self.loading = false
             }
 
-            // 阶段 2：轮询 Rust 句柄。扫描在线程内运行，轮询本身极轻。
+            // 阶段 2：轮询 Rust 句柄。扫描在后台线程运行。
+            // - 无历史（首次）：读取**部分结果 + 进度**，让列表"边扫边长出来"；
+            // - 有历史（缓存/SQLite 命中）：保持完整旧数据不回退，仅在末尾原子替换，
+            //   避免部分合计（偏小）造成"先大后小"的视觉倒退。
             while !scan.isDone {
                 if gen != self.generation {
                     scan.cancel()
                     return
                 }
-                try? await Task.sleep(for: .milliseconds(100))
+                let progress = scan.progress
+                let partial = hasHistory ? [] : scan.partialResult()
+                if gen == self.generation {
+                    self.scanProgress = progress
+                    if !partial.isEmpty {
+                        withAnimation(.easeInOut(duration: 0.28)) {
+                            self.entries = Self.sorted(partial, key: self.sortKey, ascending: self.ascending)
+                            self.loading = false
+                        }
+                    }
+                }
+                try? await Task.sleep(for: .milliseconds(120))
             }
             guard gen == self.generation else {
                 scan.cancel()
@@ -344,7 +379,11 @@ final class DiskExplorerModel: ObservableObject {
             if scan.hasResult {
                 let full = scan.result()
                 self.cache.store(full, for: target)
-                self.entries = Self.sorted(full, key: self.sortKey, ascending: self.ascending)
+                self.scanProgress = scan.progress
+                withAnimation(.easeInOut(duration: 0.3)) {
+                    self.entries = Self.sorted(full, key: self.sortKey, ascending: self.ascending)
+                    self.loading = false
+                }
             }
             self.isSizing = false
             self.showingCached = false
@@ -481,13 +520,18 @@ struct DiskExplorerView: View {
             }
             Divider()
             content
+                .animation(.easeInOut(duration: 0.2), value: model.loading)
+                .animation(.easeInOut(duration: 0.25), value: model.path)
             if model.hasSelection {
                 Divider()
                 selectionBar
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
         .frame(width: 380)
         .frame(minHeight: 460, maxHeight: 660)
+        .animation(.easeInOut(duration: 0.2), value: model.hasSelection)
+        .animation(.easeInOut(duration: 0.2), value: showFilters)
         .onAppear { model.start() }
         .confirmationDialog(
             "删除选中的 \(model.selectedRoots.count) 项（\(humanBytes(model.selectedVisibleBytes)) 起）？",
@@ -546,16 +590,19 @@ struct DiskExplorerView: View {
             if model.isSizing {
                 ProgressView()
                     .controlSize(.mini)
-                Text(model.showingCached ? "更新中" : "统计中")
+                Text(model.progressLabel)
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                    .contentTransition(.numericText())
             } else if !model.visibleEntries.isEmpty {
                 Text(humanBytes(model.levelTotal))
                     .font(.caption).foregroundStyle(.secondary)
+                    .contentTransition(.numericText())
             }
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 6)
+        .animation(.easeInOut(duration: 0.2), value: model.isSizing)
     }
 
     // 排序栏：维度选择器 + 升降序 + 筛选开关 + 全选。
@@ -629,11 +676,18 @@ struct DiskExplorerView: View {
                             onToggle: { model.toggle(entry) },
                             onOpen: { if entry.isDir { model.enter(entry.path) } }
                         )
+                        .transition(.asymmetric(
+                            insertion: .opacity.combined(with: .move(edge: .top)),
+                            removal: .opacity
+                        ))
                     }
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 8)
+                // 流式增长/重排时行位移成动画，而非硬切。
+                .animation(.easeInOut(duration: 0.28), value: model.orderSignature)
             }
+            .transition(.opacity)
         }
     }
 
@@ -793,8 +847,13 @@ struct DiskEntryRow: View {
                             GeometryReader { geo in
                                 ZStack(alignment: .leading) {
                                     Capsule().fill(.quaternary)
-                                    Capsule().fill(entry.isDir ? Color.accentColor : Color.secondary)
-                                        .frame(width: max(2, geo.size.width * entry.ratio))
+                                    if entry.isDir && !entry.sizeComputed {
+                                        // 未算出：微光骨架，暗示"正在填充"，而非空/0。
+                                        ShimmerCapsule()
+                                    } else {
+                                        Capsule().fill(entry.isDir ? Color.accentColor : Color.secondary)
+                                            .frame(width: max(2, geo.size.width * entry.ratio))
+                                    }
                                 }
                             }
                             .frame(height: 4)
@@ -803,12 +862,9 @@ struct DiskEntryRow: View {
 
                     VStack(alignment: .trailing, spacing: 3) {
                         if entry.isDir && !entry.sizeComputed {
-                            HStack(spacing: 4) {
-                                ProgressView().controlSize(.mini)
-                                Text("计算中")
-                            }
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                            Text("计算中")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
                             Text("—")
                                 .font(.caption2)
                                 .foregroundStyle(.tertiary)
@@ -816,6 +872,7 @@ struct DiskEntryRow: View {
                             Text(humanBytes(entry.bytes))
                                 .font(.system(.subheadline, design: .rounded).weight(.semibold))
                                 .monospacedDigit()
+                                .contentTransition(.numericText())
                             Text(entry.isDir ? "\(entry.fileCount) 项" : relativeTime(entry.modifiedSecs))
                                 .font(.caption2).foregroundStyle(.secondary)
                         }
@@ -851,4 +908,36 @@ func relativeTime(_ secs: UInt64) -> String {
     if diff < 86400 * 30 { return "\(Int(diff / 86400))天前" }
     if diff < 86400 * 365 { return "\(Int(diff / (86400 * 30)))个月前" }
     return "\(Int(diff / (86400 * 365)))年前"
+}
+
+/// 占比条的"计算中"骨架：一道高亮沿轨道循环滑动，暗示"正在填充"。
+/// 纯装饰，不表达任何真实占比。
+struct ShimmerCapsule: View {
+    @State private var phase: CGFloat = -1
+
+    var body: some View {
+        GeometryReader { geo in
+            let w = geo.size.width
+            Capsule()
+                .fill(
+                    LinearGradient(
+                        colors: [
+                            Color.accentColor.opacity(0.15),
+                            Color.accentColor.opacity(0.55),
+                            Color.accentColor.opacity(0.15),
+                        ],
+                        startPoint: .leading,
+                        endPoint: .trailing
+                    )
+                )
+                .frame(width: max(w * 0.4, 12))
+                .offset(x: phase * w)
+                .onAppear {
+                    withAnimation(.easeInOut(duration: 1.1).repeatForever(autoreverses: false)) {
+                        phase = 1.2
+                    }
+                }
+        }
+        .clipShape(Capsule())
+    }
 }

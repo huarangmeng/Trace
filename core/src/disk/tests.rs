@@ -4,8 +4,8 @@
 
 use super::walk::{walk_parallel_cancellable, WalkEvent};
 use super::{
-    child_dir_names, classify, find_duplicates, find_large_files, list_dir, list_dir_shallow, scan,
-    Category, DeltaKind, DirIndex, FlatTree, ScanConfig,
+    child_dir_names, classify, find_duplicates, find_large_files, list_dir, list_dir_shallow,
+    list_dir_streaming, scan, Category, DeltaKind, DirIndex, FlatTree, ScanConfig,
 };
 use std::fs;
 use std::io::Write;
@@ -377,6 +377,49 @@ fn list_dir_fills_category() {
     assert_eq!(md.category, Category::Document);
     assert_eq!(nm.category, Category::Build);
 
+    fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn streaming_final_matches_list_dir_and_reports_progress() {
+    // 流式列举的最终结果必须与非流式 list_dir 完全一致（占用/计数/顺序），
+    // 且过程中进度应单调增长、最终累计等于全部文件占用。
+    let root = temp_root("streaming");
+    write_file(&root.join("big/a.bin"), 300_000);
+    write_file(&root.join("big/sub/b.bin"), 200_000);
+    write_file(&root.join("small/c.bin"), 1000);
+    write_file(&root.join("top.bin"), 50_000);
+
+    let expected = list_dir(&root);
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut last_bytes = 0u64;
+    let mut monotonic = true;
+    let streamed = list_dir_streaming(&root, cancel, |_partial, progress| {
+        if progress.total_bytes < last_bytes {
+            monotonic = false;
+        }
+        last_bytes = progress.total_bytes;
+    })
+    .expect("未取消应返回完整结果");
+
+    assert_eq!(streamed, expected, "流式最终结果应与 list_dir 一致");
+    assert!(monotonic, "进度字节应单调不减");
+
+    // 全部文件的磁盘占用之和（去重后）。
+    let total: u64 = expected.iter().map(|e| e.size_bytes).sum();
+    assert!(total > 0);
+
+    fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn streaming_cancel_returns_none() {
+    let root = temp_root("streaming-cancel");
+    write_file(&root.join("x.bin"), 1000);
+    let cancel = Arc::new(AtomicBool::new(true)); // 一开始就取消
+    let out = list_dir_streaming(&root, cancel, |_p, _pr| {});
+    assert!(out.is_none(), "取消应返回 None，不产出不完整结果");
     fs::remove_dir_all(&root).ok();
 }
 

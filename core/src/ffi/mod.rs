@@ -8,9 +8,9 @@
 
 use crate::cleaner::{self, assess, delete_path, CleanPlan, DeleteAssessment};
 use crate::disk::{
-    child_dir_names, find_duplicates, find_large_files, list_dir, list_dir_cancellable,
-    list_dir_shallow, scan, volume_usage, DirEntry, DuplicateGroup, FlatTree, LargeFile,
-    ScanConfig, ScanStats,
+    child_dir_names, find_duplicates, find_large_files, list_dir, list_dir_shallow,
+    list_dir_streaming, scan, volume_usage, DirEntry, DuplicateGroup, FlatTree, LargeFile,
+    ScanConfig, ScanProgress, ScanStats,
 };
 use crate::health_number;
 use crate::memory::MemoryOverview;
@@ -114,6 +114,9 @@ mod ffi {
         fn scan_entry_file_count(&self, i: u32) -> u64;
         fn scan_entry_modified(&self, i: u32) -> u64;
         fn scan_entry_category(&self, i: u32) -> u32;
+        // 流式进度：已累计字节 / 已处理文件数（用于"统计中 N 项 · X GB"）。
+        fn scan_progress_bytes(&self) -> u64;
+        fn scan_progress_files(&self) -> u64;
     }
 
     // 直接子目录名（opaque，廉价）：只 read_dir 一层，不扫子树、不算体积。
@@ -471,12 +474,19 @@ fn disk_list_shallow(path: &str) -> DirListing {
     }
 }
 
-// ---- 磁盘浏览器：可取消后台全量列举 ----
+// ---- 磁盘浏览器：可取消后台流式列举 ----
 
 struct DirScanState {
-    entries: Mutex<Option<Vec<DirEntry>>>,
+    /// 实时列表：流式扫描过程中周期性写入的**部分结果**，完成时写入完整结果。
+    /// UI 轮询读取这里即可"边扫边长出来"。`complete` 标记是否已是最终完整结果。
+    entries: Mutex<Vec<DirEntry>>,
+    /// entries 是否已是最终完整结果（取消时保持 false，避免污染缓存）。
+    complete: AtomicBool,
     done: AtomicBool,
     cancel: Arc<AtomicBool>,
+    /// 进度（流式累计，Relaxed 足够，仅供展示）。
+    progress_bytes: std::sync::atomic::AtomicU64,
+    progress_files: std::sync::atomic::AtomicU64,
 }
 
 pub struct DirScanHandle {
@@ -489,11 +499,7 @@ impl DirScanHandle {
     }
 
     fn scan_has_result(&self) -> bool {
-        self.state
-            .entries
-            .lock()
-            .map(|entries| entries.is_some())
-            .unwrap_or(false)
+        self.state.complete.load(Ordering::Acquire)
     }
 
     fn scan_cancel(&self) {
@@ -504,8 +510,7 @@ impl DirScanHandle {
         self.state
             .entries
             .lock()
-            .ok()
-            .and_then(|g| g.as_ref().map(|entries| entries.len() as u32))
+            .map(|g| g.len() as u32)
             .unwrap_or(0)
     }
 
@@ -514,10 +519,7 @@ impl DirScanHandle {
             .entries
             .lock()
             .ok()
-            .and_then(|g| {
-                g.as_ref()
-                    .and_then(|entries| entries.get(i as usize).map(read))
-            })
+            .and_then(|g| g.get(i as usize).map(read))
             .unwrap_or(default)
     }
 
@@ -553,6 +555,14 @@ impl DirScanHandle {
     fn scan_entry_category(&self, i: u32) -> u32 {
         self.with_entry(i, 0, |e| e.category.code())
     }
+
+    fn scan_progress_bytes(&self) -> u64 {
+        self.state.progress_bytes.load(Ordering::Relaxed)
+    }
+
+    fn scan_progress_files(&self) -> u64 {
+        self.state.progress_files.load(Ordering::Relaxed)
+    }
 }
 
 impl Drop for DirScanHandle {
@@ -562,23 +572,40 @@ impl Drop for DirScanHandle {
 }
 
 fn disk_list_start(path: &str) -> DirScanHandle {
+    use std::sync::atomic::AtomicU64;
     let cancel = Arc::new(AtomicBool::new(false));
     let state = Arc::new(DirScanState {
-        entries: Mutex::new(None),
+        entries: Mutex::new(Vec::new()),
+        complete: AtomicBool::new(false),
         done: AtomicBool::new(false),
         cancel: Arc::clone(&cancel),
+        progress_bytes: AtomicU64::new(0),
+        progress_files: AtomicU64::new(0),
     });
     let worker_state = Arc::clone(&state);
     let path = PathBuf::from(path);
 
     std::thread::spawn(move || {
-        let result = list_dir_cancellable(&path, cancel);
+        // 流式扫描：过程中周期性把部分结果 + 进度写入共享状态，UI 轮询即可增量刷新。
+        let publish = |partial: Vec<DirEntry>, progress: ScanProgress| {
+            worker_state
+                .progress_bytes
+                .store(progress.total_bytes, Ordering::Relaxed);
+            worker_state
+                .progress_files
+                .store(progress.files_done, Ordering::Relaxed);
+            if let Ok(mut slot) = worker_state.entries.lock() {
+                *slot = partial;
+            }
+        };
+        let result = list_dir_streaming(&path, cancel, publish);
         if let Some(entries) = result {
             // 先原子持久化，再发布完成结果：下次启动可直接命中同一份完整数据。
             let _ = crate::snapshot::store_browser_listing(&path, &entries);
             if let Ok(mut slot) = worker_state.entries.lock() {
-                *slot = Some(entries);
+                *slot = entries;
             }
+            worker_state.complete.store(true, Ordering::Release);
         }
         worker_state.done.store(true, Ordering::Release);
     });

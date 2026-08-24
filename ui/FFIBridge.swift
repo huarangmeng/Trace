@@ -144,7 +144,14 @@ struct DirEntryInfo: Identifiable {
     var ratio: Double = 0 // 占当前层合计的比例（由门面填充，供占比条使用）
 }
 
-/// 可取消的后台目录全量扫描任务。封装 swift-bridge 生成类型，避免 UI 泄露 FFI 细节。
+/// 扫描进度（流式）：已累计字节 + 已处理文件数。
+struct ScanProgressInfo {
+    var bytes: UInt64 = 0
+    var files: UInt64 = 0
+}
+
+/// 可取消的后台目录流式扫描任务。封装 swift-bridge 生成类型，避免 UI 泄露 FFI 细节。
+/// 扫描过程中周期性发布部分结果，UI 可轮询 `partialResult()` 实现"边扫边长出来"。
 final class DiskScanJob {
     private let handle: DirScanHandle
 
@@ -155,12 +162,27 @@ final class DiskScanJob {
     var isDone: Bool { handle.scan_done() }
     var hasResult: Bool { handle.scan_has_result() }
 
+    /// 当前流式进度（随扫描推进增长）。
+    var progress: ScanProgressInfo {
+        ScanProgressInfo(bytes: handle.scan_progress_bytes(), files: handle.scan_progress_files())
+    }
+
     func cancel() {
         handle.scan_cancel()
     }
 
-    /// 仅在 `isDone == true` 后读取。被取消的任务返回空列表。
+    /// 最终完整结果（仅在 `hasResult == true` 后读取，所有条目 sizeComputed=true）。
     func result() -> [DirEntryInfo] {
+        readSnapshot(computed: true)
+    }
+
+    /// 扫描中的部分结果：目录合计仍在累计，标记 sizeComputed=false 以便 UI 显示占位。
+    func partialResult() -> [DirEntryInfo] {
+        readSnapshot(computed: false)
+    }
+
+    /// 读取当前 handle 里的列表快照。`computed` 表示这些数值是否已是最终值。
+    private func readSnapshot(computed: Bool) -> [DirEntryInfo] {
         let n = handle.scan_entry_count()
         var maxBytes: UInt64 = 0
         for i in 0..<n { maxBytes = max(maxBytes, handle.scan_entry_bytes(i)) }
@@ -169,16 +191,18 @@ final class DiskScanJob {
         out.reserveCapacity(Int(n))
         for i in 0..<n {
             let bytes = handle.scan_entry_bytes(i)
+            let isDir = handle.scan_entry_is_dir(i)
             out.append(DirEntryInfo(
                 id: handle.scan_entry_path(i).toString(),
                 name: handle.scan_entry_name(i).toString(),
                 path: handle.scan_entry_path(i).toString(),
-                isDir: handle.scan_entry_is_dir(i),
+                isDir: isDir,
                 bytes: bytes,
                 fileCount: handle.scan_entry_file_count(i),
                 modifiedSecs: handle.scan_entry_modified(i),
                 category: EntryCategory(rawValue: handle.scan_entry_category(i)) ?? .other,
-                sizeComputed: true,
+                // 部分结果里目录合计尚在增长，标记未定；文件本身精确。
+                sizeComputed: computed || !isDir,
                 ratio: maxBytes == 0 ? 0 : Double(bytes) / Double(maxBytes)
             ))
         }

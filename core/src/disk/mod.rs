@@ -25,7 +25,8 @@ mod walk;
 
 pub use duplicates::{find_duplicates, DuplicateGroup};
 pub use explorer::{
-    child_dir_names, classify, list_dir, list_dir_cancellable, list_dir_shallow, Category, DirEntry,
+    child_dir_names, classify, list_dir, list_dir_cancellable, list_dir_shallow,
+    list_dir_streaming, Category, DirEntry, ScanProgress,
 };
 pub use index::{DeltaKind, DirDelta, DirIndex};
 pub use large_files::{find_large_files, LargeFile};
