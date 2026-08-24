@@ -77,6 +77,101 @@ struct ProcKindGroup: Identifiable {
     let rss: UInt64
 }
 
+/// 单个进程（内存维度 + 分类 + 终止前的安全评估）。判断全在 Rust，这里只映射。
+struct ProcInfo: Identifiable {
+    let id: Int32          // 用 pid 作为稳定标识
+    let pid: Int32
+    let ppid: Int32
+    let name: String
+    let rss: UInt64
+    let uptimeSecs: UInt64
+    let kindCode: UInt32
+    let kindLabel: String
+    let isIdle: Bool
+    /// 终止风险：1安全 2审阅 3危险。
+    let termRisk: UInt32
+    let termRequiresConfirm: Bool
+    let termExplanation: String
+
+    var riskLabel: String {
+        switch termRisk {
+        case 1: return "安全"
+        case 2: return "审阅"
+        case 3: return "危险"
+        default: return "—"
+        }
+    }
+
+    /// 是否为开发者关心的、可识别类别（用于默认聚焦/筛选）。
+    var isDevKind: Bool { kindCode != 0 }
+}
+
+/// 终止进程的结果码（对齐 Rust TerminateOutcome::code）。
+enum TerminateResult: UInt32 {
+    case terminated = 0
+    case confirmRequired = 1
+    case notPresent = 2
+    case failed = 3
+
+    var message: String {
+        switch self {
+        case .terminated: return "已终止"
+        case .confirmRequired: return "需要确认"
+        case .notPresent: return "已不存在"
+        case .failed: return "终止失败（可能需要权限）"
+        }
+    }
+}
+
+/// 一次进程快照会话：封装 swift-bridge 的 `ProcessSnapshot` opaque handle。
+/// 读取的进程列表与随后的 `terminate(pid:)` 落在同一份快照上，保证 pid 语义一致，
+/// 避免 pid 复用导致误杀。UI 通过它列表 + 终止，不接触 FFI 细节。
+///
+/// `@unchecked Sendable`：句柄只被单一任务串行访问（先在后台任务里 capture + 列表，
+/// 之后在后台任务里 terminate），从不并发共享；标记以便在后台线程上创建/使用，
+/// 不阻塞主线程（进程 capture 走 libproc，需离开 UI 线程）。
+final class ProcessSession: @unchecked Sendable {
+    private let handle: ProcessSnapshot
+
+    init() {
+        handle = process_snapshot()
+    }
+
+    /// 读取全部进程（含分类 + 终止评估）。默认按内存降序。
+    func processes() -> [ProcInfo] {
+        let n = handle.proc_count()
+        var out: [ProcInfo] = []
+        out.reserveCapacity(Int(n))
+        for i in 0..<n {
+            let pid = handle.proc_pid(i)
+            out.append(ProcInfo(
+                id: pid,
+                pid: pid,
+                ppid: handle.proc_ppid(i),
+                name: handle.proc_name(i).toString(),
+                rss: handle.proc_rss(i),
+                uptimeSecs: handle.proc_uptime(i),
+                kindCode: handle.proc_kind_code(i),
+                kindLabel: handle.proc_kind_label(i).toString(),
+                isIdle: handle.proc_is_idle(i, TraceCore.idleThresholdSecs),
+                termRisk: handle.proc_term_risk(i),
+                termRequiresConfirm: handle.proc_term_requires_confirm(i),
+                termExplanation: handle.proc_term_explanation(i).toString()
+            ))
+        }
+        out.sort { $0.rss > $1.rss }
+        return out
+    }
+
+    /// 终止某进程（dangerous 需 confirm=true）。Rust 侧先评估再发信号：
+    /// 先 SIGTERM 优雅退出，宽限期内不退则自动升级 SIGKILL 强制终止。
+    @discardableResult
+    func terminate(pid: Int32, confirm: Bool) -> TerminateResult {
+        let code = handle.proc_terminate(pid, confirm)
+        return TerminateResult(rawValue: code) ?? .failed
+    }
+}
+
 // MARK: - 磁盘
 
 /// 卷容量（某路径所在文件系统）。
@@ -372,6 +467,9 @@ struct TickOutcome {
 // MARK: - Bridge 门面
 
 enum TraceCore {
+    /// 空闲判定阈值（秒），与 Rust process::DEFAULT_IDLE_THRESHOLD_SECS 对齐。
+    static let idleThresholdSecs: UInt64 = 3600
+
     /// 读取内存概览。
     static func memory() -> MemoryInfo {
         let m = memory_overview()
@@ -381,6 +479,11 @@ enum TraceCore {
             cached: m.cached, swapTotal: m.swap_total, swapUsed: m.swap_used,
             pressure: m.pressure
         )
+    }
+
+    /// 是否已获得「完全磁盘访问权限」。判断在 Rust（只读探测 TCC 保护目录，无副作用）。
+    static func hasFullDiskAccess() -> Bool {
+        has_full_disk_access()
     }
 
     /// 清理预览（快照提速版）：体积优先取历史快照缓存（默认 24h 有效），大缓存秒出。
@@ -481,6 +584,12 @@ enum TraceCore {
             ))
         }
         return out
+    }
+
+    /// 采集一次进程快照，封装成可读取列表 + 在同一快照上终止的会话。
+    /// 终止必须落在“评估时那一份快照”上（pid 语义一致），故用同一 handle。
+    static func processSnapshot() -> ProcessSession {
+        ProcessSession()
     }
 
     // MARK: 磁盘

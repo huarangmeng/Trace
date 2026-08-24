@@ -14,6 +14,7 @@ use crate::disk::{
 };
 use crate::health_number;
 use crate::memory::MemoryOverview;
+use crate::permission::has_full_disk_access;
 use crate::process::ProcessTree;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -24,6 +25,9 @@ mod ffi {
     extern "Rust" {
         // M0 冒烟：SwiftUI 调用后应拿到 42。
         fn health_number() -> i64;
+
+        // 是否已获得「完全磁盘访问权限」。未授权时 UI 展示引导卡片并跳设置。
+        fn has_full_disk_access() -> bool;
     }
 
     // 每个 opaque 类型单独一个 extern 块：避免多类型混在一起时 swift-bridge
@@ -207,6 +211,14 @@ mod ffi {
         fn proc_kind_code(&self, i: u32) -> u32;
         fn proc_kind_label(&self, i: u32) -> String;
         fn proc_is_idle(&self, i: u32, idle_threshold_secs: u64) -> bool;
+        // 终止某进程前的安全评估（按下标）：分级 + 是否需确认 + 解释。
+        // risk：1=safe,2=review,3=dangerous。
+        fn proc_term_risk(&self, i: u32) -> u32;
+        fn proc_term_requires_confirm(&self, i: u32) -> bool;
+        fn proc_term_explanation(&self, i: u32) -> String;
+        // 终止某进程（按 pid，仅限本快照已知进程）。dangerous 需 confirm=true。
+        // 返回结果码：0=已终止,1=需确认,2=不存在,3=失败(多为权限)。
+        fn proc_terminate(&self, pid: i32, confirm: bool) -> u32;
         // 按类别聚合（内存降序）：类别数 + 逐项读取。
         fn kind_group_count(&self) -> u32;
         fn kind_group_label(&self, g: u32) -> String;
@@ -816,6 +828,31 @@ impl ProcessSnapshot {
             .get(i as usize)
             .map(|p| crate::process::is_probably_idle(p.kind, p.uptime_secs, idle_threshold_secs))
             .unwrap_or(false)
+    }
+
+    fn proc_term_risk(&self, i: u32) -> u32 {
+        self.tree
+            .procs
+            .get(i as usize)
+            .map(|p| crate::process::assess_terminate(p.kind, p.uptime_secs).risk.code())
+            .unwrap_or(0)
+    }
+    fn proc_term_requires_confirm(&self, i: u32) -> bool {
+        self.tree
+            .procs
+            .get(i as usize)
+            .map(|p| crate::process::assess_terminate(p.kind, p.uptime_secs).requires_confirm())
+            .unwrap_or(true)
+    }
+    fn proc_term_explanation(&self, i: u32) -> String {
+        self.tree
+            .procs
+            .get(i as usize)
+            .map(|p| crate::process::assess_terminate(p.kind, p.uptime_secs).explanation)
+            .unwrap_or_default()
+    }
+    fn proc_terminate(&self, pid: i32, confirm: bool) -> u32 {
+        self.tree.terminate(pid, confirm).code()
     }
 
     fn kind_group_count(&self) -> u32 {

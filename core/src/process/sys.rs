@@ -66,6 +66,10 @@ struct ProcBsdInfo {
     pbi_start_tvusec: u64,
 }
 
+// 信号常量（见 <signal.h>）。
+const SIGTERM: i32 = 15;
+const SIGKILL: i32 = 9;
+
 extern "C" {
     fn proc_listpids(t: u32, typeinfo: u32, buffer: *mut std::os::raw::c_void, buffersize: i32)
         -> i32;
@@ -77,6 +81,29 @@ extern "C" {
         buffersize: i32,
     ) -> i32;
     fn proc_pidpath(pid: i32, buffer: *mut std::os::raw::c_void, buffersize: u32) -> i32;
+    // 发送信号：成功返回 0，失败返回 -1（errno 记录原因）。
+    fn kill(pid: i32, sig: i32) -> i32;
+}
+
+/// 向进程发送终止信号。`force=true` 用 SIGKILL（强杀），否则 SIGTERM（优雅退出）。
+///
+/// 返回底层 `kill(2)` 是否成功（0 => true）。调用方负责在上层做分类/存在性校验，
+/// 本函数只做系统调用，隔离 unsafe。
+pub fn terminate(pid: i32, force: bool) -> bool {
+    if pid <= 1 {
+        // 拒绝对 init/内核（0/1）或非法 pid 发信号。
+        return false;
+    }
+    let sig = if force { SIGKILL } else { SIGTERM };
+    unsafe { kill(pid, sig) == 0 }
+}
+
+/// 探测进程是否仍存在（`kill(pid, 0)`：不发信号，只做权限/存在性检查）。
+pub fn is_alive(pid: i32) -> bool {
+    if pid <= 0 {
+        return false;
+    }
+    unsafe { kill(pid, 0) == 0 }
 }
 
 /// 一个进程的原始信息（供上层 `process` 组装树/分类/统计）。

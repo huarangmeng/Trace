@@ -2,6 +2,7 @@
 
 use super::classification::{classify, is_probably_idle, ProcKind};
 use super::sys::RawProc;
+use super::{assess_terminate, TerminateRisk, DEFAULT_IDLE_THRESHOLD_SECS};
 
 fn raw(path: &str, name: &str) -> RawProc {
     RawProc {
@@ -62,4 +63,35 @@ fn idle_only_for_long_lived_daemons() {
     assert!(!is_probably_idle(ProcKind::GradleDaemon, 60, 3600));
     // 非 daemon 类别不参与该判定。
     assert!(!is_probably_idle(ProcKind::Node, 99999, 3600));
+}
+
+#[test]
+fn idle_daemon_is_safe_to_terminate() {
+    // 长存活的空闲 Gradle Daemon：安全终止。
+    let a = assess_terminate(ProcKind::GradleDaemon, DEFAULT_IDLE_THRESHOLD_SECS + 1);
+    assert_eq!(a.risk, TerminateRisk::Safe);
+    assert!(!a.requires_confirm());
+}
+
+#[test]
+fn active_daemon_needs_review() {
+    // 刚启动的 daemon 未达空闲阈值：需审阅但不强制确认。
+    let a = assess_terminate(ProcKind::KotlinDaemon, 10);
+    assert_eq!(a.risk, TerminateRisk::Review);
+    assert!(!a.requires_confirm());
+}
+
+#[test]
+fn dev_tools_need_review() {
+    // 开发工具（Simulator/adb 等）：审阅级别。
+    assert_eq!(assess_terminate(ProcKind::Simulator, 0).risk, TerminateRisk::Review);
+    assert_eq!(assess_terminate(ProcKind::Docker, 0).risk, TerminateRisk::Review);
+}
+
+#[test]
+fn unknown_process_is_dangerous_and_needs_confirm() {
+    // 未识别进程默认危险，必须二次确认。
+    let a = assess_terminate(ProcKind::Other, 99999);
+    assert_eq!(a.risk, TerminateRisk::Dangerous);
+    assert!(a.requires_confirm());
 }

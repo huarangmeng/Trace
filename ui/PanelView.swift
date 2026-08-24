@@ -37,6 +37,20 @@ final class PanelModel: ObservableObject {
     @Published var collecting = false
     @Published var lastTick: TickOutcome? = nil
 
+    /// 是否已获得完全磁盘访问权限。false 时概览顶部展示引导卡片。
+    /// 初始设为 true，避免授权状态未知时闪一下卡片；启动后立刻用真实值覆盖。
+    @Published var hasFullDiskAccess = true
+
+    /// 重新检测完全磁盘访问权限（很快，只读探测）。启动与 App 激活时调用。
+    func refreshPermission() {
+        Task {
+            let ok = await Task.detached(priority: .userInitiated) {
+                TraceCore.hasFullDiskAccess()
+            }.value
+            self.hasFullDiskAccess = ok
+        }
+    }
+
     /// 刷新内存概览（很快，可频繁调用）。
     func refreshMemory() {
         loadingMemory = true
@@ -154,11 +168,19 @@ struct PanelView: View {
     @StateObject private var model = PanelModel()
     /// 是否处于磁盘浏览器页（点 Disk 进入，返回回到概览）。
     @State private var showingDiskExplorer = false
+    /// 是否处于内存详情页（点 Memory 进入，返回回到概览）。
+    @State private var showingMemoryDetail = false
 
     var body: some View {
         if showingDiskExplorer {
             DiskExplorerView(root: NSHomeDirectory()) {
                 showingDiskExplorer = false
+            }
+        } else if showingMemoryDetail {
+            MemoryDetailView {
+                showingMemoryDetail = false
+                // 返回后刷新概览内存（可能刚终止了进程）。
+                model.refreshMemory()
             }
         } else {
             overview
@@ -171,7 +193,12 @@ struct PanelView: View {
             Divider()
             ScrollView {
                 VStack(spacing: 14) {
-                    StatRow(memory: model.memory, disk: model.disk, loading: model.loadingMemory) {
+                    if !model.hasFullDiskAccess {
+                        FullDiskAccessCard { model.refreshPermission() }
+                    }
+                    StatRow(memory: model.memory, disk: model.disk, loading: model.loadingMemory, onOpenMemory: {
+                        showingMemoryDetail = true
+                    }) {
                         showingDiskExplorer = true
                     }
                     Divider()
@@ -180,15 +207,21 @@ struct PanelView: View {
                     CleanupSection(model: model)
                 }
                 .padding(14)
+                .animation(.easeInOut(duration: 0.25), value: model.hasFullDiskAccess)
             }
         }
         .frame(width: 380)
         .frame(minHeight: 420, maxHeight: 620)
         .onAppear {
+            model.refreshPermission()
             model.refreshMemory()
             model.refreshDisk()
             model.refreshCleanSources()
             model.analyzeGrowth()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            // 用户从系统设置授权回来后，App 重新激活即刷新权限状态，卡片自动消失。
+            model.refreshPermission()
         }
         .onReceive(NotificationCenter.default.publisher(for: .traceSnapshotDidUpdate)) { _ in
             // 后台完整采集已落库；只重查 SQLite，不再触发采集。
@@ -229,11 +262,66 @@ struct PanelView: View {
     }
 }
 
+/// 完全磁盘访问权限引导卡片：未授权时显示在概览顶部。
+/// macOS 不允许 App 主动弹出该权限的授权框，只能引导用户去系统设置手动开启；
+/// 本卡片提供一键跳转到「完全磁盘访问权限」面板，并支持授权后重新检测。
+struct FullDiskAccessCard: View {
+    /// 用户点「重新检测」时回调（也会在 App 激活时自动检测）。
+    let onRecheck: () -> Void
+
+    /// 完全磁盘访问权限设置面板的深链。
+    private static let settingsURL =
+        "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles"
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Image(systemName: "lock.shield")
+                    .foregroundStyle(.orange)
+                Text("需要完全磁盘访问权限")
+                    .font(.subheadline.weight(.semibold))
+            }
+            Text("授予后 Trace 才能完整扫描磁盘各处占用，且不再逐个目录弹窗请求。授权后无需重启。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            HStack(spacing: 8) {
+                Button {
+                    if let url = URL(string: Self.settingsURL) {
+                        NSWorkspace.shared.open(url)
+                    }
+                } label: {
+                    Text("打开系统设置")
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+
+                Button("已授权，重新检测", action: onRecheck)
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 10)
+                .fill(Color.orange.opacity(0.10))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .strokeBorder(Color.orange.opacity(0.35), lineWidth: 1)
+        )
+    }
+}
+
 /// 三数字概览：Memory / Pressure / Disk。点 Disk 进入磁盘浏览器逐级下钻。
 struct StatRow: View {
     let memory: MemoryInfo
     let disk: DiskCapacityInfo
     let loading: Bool
+    /// 点击 Memory 卡片的回调。
+    let onOpenMemory: () -> Void
     /// 点击 Disk 卡片的回调。
     let onOpenDisk: () -> Void
 
@@ -242,30 +330,29 @@ struct StatRow: View {
             StatCard(
                 title: "内存",
                 value: memory.total == 0 ? "—" : "\(humanBytes(memory.used)) / \(humanBytes(memory.total))",
-                accent: memory.usedRatio > 0.9 ? .orange : .blue,
-                progress: memory.usedRatio
-            )
-            StatCard(
-                title: "压力",
-                value: memory.pressureLabel,
                 accent: pressureColor,
-                progress: nil
+                progress: memory.usedRatio,
+                onTap: onOpenMemory,
+                hint: "查看内存占用与进程（可终止空闲 Daemon）",
+                // 卡片配色随内存压力变化：正常蓝 / 警告橙 / 紧急红。
+                badge: memory.pressure >= 2 ? memory.pressureLabel : nil
             )
             StatCard(
                 title: "磁盘",
                 value: disk.total == 0 ? "—" : "\(humanBytes(disk.used)) / \(humanBytes(disk.total))",
                 accent: disk.usedRatio > 0.9 ? .orange : .green,
                 progress: disk.usedRatio,
-                onTap: onOpenDisk
+                onTap: onOpenDisk,
+                hint: "查看磁盘占用（逐级下钻）"
             )
         }
     }
 
     private var pressureColor: Color {
         switch memory.pressure {
-        case 2: return .yellow
+        case 2: return .orange
         case 3: return .red
-        default: return .green
+        default: return .blue
         }
     }
 }
@@ -277,11 +364,22 @@ struct StatCard: View {
     let accent: Color
     let progress: Double?
     var onTap: (() -> Void)? = nil
+    /// 可点击时的悬浮提示文案。
+    var hint: String = "查看详情"
+    /// 可选状态徽标（如内存压力「警告/紧急」），跟随 accent 配色，点明当前色的含义。
+    var badge: String? = nil
 
     var body: some View {
         let card = VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 4) {
                 Text(title).font(.caption).foregroundStyle(.secondary)
+                if let badge {
+                    Text(badge)
+                        .font(.caption2.weight(.semibold))
+                        .padding(.horizontal, 5).padding(.vertical, 1)
+                        .background(accent.opacity(0.20), in: Capsule())
+                        .foregroundStyle(accent)
+                }
                 if onTap != nil {
                     Spacer(minLength: 0)
                     Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.tertiary)
@@ -302,7 +400,7 @@ struct StatCard: View {
         if let onTap {
             Button(action: onTap) { card }
                 .buttonStyle(.plain)
-                .help("查看磁盘占用（逐级下钻）")
+                .help(hint)
         } else {
             card
         }

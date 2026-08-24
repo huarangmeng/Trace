@@ -132,6 +132,18 @@ final class DiskExplorerModel: ObservableObject {
 
     var canGoUp: Bool { path != "/" }
 
+    /// 当前路径拆成面包屑段：每段带显示名 + 该段对应的绝对路径，供点击直达任意祖先层。
+    /// 根 `/` 单独作为第一段（显示为 "/"），其余按分隔符逐段累积绝对路径。
+    var breadcrumbs: [(name: String, path: String)] {
+        var result: [(String, String)] = [("/", "/")]
+        var current = ""
+        for component in path.split(separator: "/") {
+            current += "/" + component
+            result.append((String(component), current))
+        }
+        return result
+    }
+
     /// 经筛选后的当前层条目（UI 实际渲染的列表）。
     var visibleEntries: [DirEntryInfo] {
         filter.isActive ? entries.filter { filter.matches($0) } : entries
@@ -579,11 +591,7 @@ struct DiskExplorerView: View {
             .disabled(!model.canGoUp || model.loading)
             .help("返回上级")
 
-            Text(model.path)
-                .font(.caption.monospaced())
-                .lineLimit(1)
-                .truncationMode(.head)
-                .foregroundStyle(.secondary)
+            breadcrumbBar
 
             Spacer(minLength: 4)
 
@@ -603,6 +611,43 @@ struct DiskExplorerView: View {
         .padding(.horizontal, 14)
         .padding(.vertical, 6)
         .animation(.easeInOut(duration: 0.2), value: model.isSizing)
+    }
+
+    // 可点击路径面包屑：每一段直达对应祖先层，不再只能逐级 back。
+    // 横向滚动 + 末段（当前层）高亮不可点；深路径自动滚到末尾露出当前目录。
+    private var breadcrumbBar: some View {
+        ScrollViewReader { proxy in
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 2) {
+                    let crumbs = model.breadcrumbs
+                    ForEach(Array(crumbs.enumerated()), id: \.offset) { index, crumb in
+                        let isLast = index == crumbs.count - 1
+                        if index > 1 {
+                            Text("/")
+                                .font(.caption.monospaced())
+                                .foregroundStyle(.tertiary)
+                        }
+                        Button {
+                            if !isLast { model.enter(crumb.path) }
+                        } label: {
+                            Text(crumb.name)
+                                .font(.caption.monospaced())
+                                .foregroundStyle(isLast ? Color.primary : Color.accentColor)
+                                .lineLimit(1)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(isLast || model.loading)
+                        .id(index)
+                    }
+                }
+            }
+            .onChange(of: model.path) { _ in
+                withAnimation { proxy.scrollTo(model.breadcrumbs.count - 1, anchor: .trailing) }
+            }
+            .onAppear {
+                proxy.scrollTo(model.breadcrumbs.count - 1, anchor: .trailing)
+            }
+        }
     }
 
     // 排序栏：维度选择器 + 升降序 + 筛选开关 + 全选。

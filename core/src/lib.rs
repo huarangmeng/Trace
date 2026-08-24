@@ -9,6 +9,7 @@
 pub mod cleaner;
 pub mod disk;
 pub mod memory;
+pub mod permission;
 pub mod process;
 pub mod rules;
 pub mod snapshot;
