@@ -1,19 +1,36 @@
 import SwiftUI
 
 /// 增长归因的时间窗。首屏一律只查询 SQLite 历史点位，不触发实时重扫。
+/// `.custom` 的具体时长由 `PanelModel.customWindowHours` 提供。
 enum GrowthWindow: String, CaseIterable, Identifiable {
     case hour1 = "1 小时"
     case hours24 = "24 小时"
     case days7 = "7 天"
+    case custom = "自定义"
     var id: String { rawValue }
 
-    var seconds: Int64 {
+    /// 预设窗口的秒数；`.custom` 返回 nil（时长由 model 提供）。
+    var presetSeconds: Int64? {
         switch self {
         case .hour1: return 3600
         case .hours24: return 24 * 3600
         case .days7: return 7 * 24 * 3600
+        case .custom: return nil
         }
     }
+
+    /// 短窗（≤ 6 小时）：切窗默认仍读快照点位，但允许显式"精确重扫"。
+    var isShort: Bool {
+        if let s = presetSeconds { return s <= 6 * 3600 }
+        return false
+    }
+}
+
+/// 增长归因排序维度（product-design §4 视角二：增长量 默认 / 当前占用量）。
+enum GrowthSort: String, CaseIterable, Identifiable {
+    case delta = "增长量"
+    case occupancy = "当前占用"
+    var id: String { rawValue }
 }
 
 // 面板的共享状态：内存概览 + 清理来源 + 增长归因。所有取数在后台线程，避免卡 UI。
@@ -32,6 +49,12 @@ final class PanelModel: ObservableObject {
     @Published var growthWindow: GrowthWindow = .hour1
     @Published var growth: [GrowthItem] = []
     @Published var analyzingGrowth = false
+    /// 排序维度：增长量（默认）/ 当前占用量。
+    @Published var growthSort: GrowthSort = .delta
+    /// 自定义窗口时长（小时），仅 `.custom` 窗口生效。默认 3 小时。
+    @Published var customWindowHours: Double = 3
+    /// 是否正在做"精确重扫"（短窗 live rescan，明确的用户操作，非首屏）。
+    @Published var rescanning = false
 
     // 手动采集（"立即采集"）：进行中标记 + 最近一次采集结果。
     @Published var collecting = false
@@ -80,18 +103,50 @@ final class PanelModel: ObservableObject {
         }
     }
 
+    /// 当前时间窗对应的秒数（`.custom` 用 customWindowHours 换算，至少 1 分钟）。
+    var effectiveWindowSecs: Int64 {
+        if let s = growthWindow.presetSeconds { return s }
+        return max(60, Int64(customWindowHours * 3600))
+    }
+
     /// 查询 SQLite 中已有的增长归因。首屏/时间窗切换绝不触发磁盘重扫。
     /// 自动调度器后台补采完成后会通知视图再次调用本函数。
     func analyzeGrowth() {
         analyzingGrowth = true
+        let secs = effectiveWindowSecs
         let window = growthWindow
         Task {
-            let items = await Self.fetchGrowthCached(window)
+            let items = await Self.fetchGrowthCached(secs)
             // 只在窗口未变时应用结果，避免竞态覆盖。
-            if window == self.growthWindow {
+            if window == self.growthWindow && secs == self.effectiveWindowSecs {
                 self.growth = items
                 self.analyzingGrowth = false
             }
+        }
+    }
+
+    /// 短窗"精确重扫"：显式用户操作，对关注目录 live rescan 与最近历史点位相减，
+    /// 消除"整点相减"的相位误差（product-design §4 视角二）。不阻塞首屏，仅在用户点击时触发。
+    func rescanRecent() {
+        rescanning = true
+        let secs = effectiveWindowSecs
+        let window = growthWindow
+        Task {
+            let items = await Self.fetchGrowthLive(secs)
+            if window == self.growthWindow && secs == self.effectiveWindowSecs {
+                self.growth = items
+            }
+            self.rescanning = false
+        }
+    }
+
+    /// 按当前排序维度排好序的增长项：增长量（默认）或当前占用量降序。
+    var sortedGrowth: [GrowthItem] {
+        switch growthSort {
+        case .delta:
+            return growth  // Rust 已按增长量降序返回
+        case .occupancy:
+            return growth.sorted { $0.newSize > $1.newSize }
         }
     }
 
@@ -99,6 +154,7 @@ final class PanelModel: ObservableObject {
     /// 决策仍在 Rust（snapshot::tick）；这里只发起并展示结果。
     func collectNow() {
         collecting = true
+        let secs = effectiveWindowSecs
         let window = growthWindow
         Task {
             let outcome = await Self.runManualTick()
@@ -106,8 +162,8 @@ final class PanelModel: ObservableObject {
             self.collecting = false
             // 采集后重新分析增长（可能刚补了"当前点"）。
             self.analyzingGrowth = true
-            let items = await Self.fetchGrowthCached(window)
-            if window == self.growthWindow {
+            let items = await Self.fetchGrowthCached(secs)
+            if window == self.growthWindow && secs == self.effectiveWindowSecs {
                 self.growth = items
                 self.analyzingGrowth = false
             }
@@ -156,9 +212,15 @@ final class PanelModel: ObservableObject {
         await Task.detached(priority: .userInitiated) { TraceCore.snapshotTick(.manual) }.value
     }
     // 纯 SQLite 查询：不采集、不做 live rescan，保证首屏与切窗毫秒级返回。
-    private static func fetchGrowthCached(_ window: GrowthWindow) async -> [GrowthItem] {
+    private static func fetchGrowthCached(_ windowSecs: Int64) async -> [GrowthItem] {
         await Task.detached(priority: .userInitiated) {
-            TraceCore.growthSince(windowSecs: window.seconds)
+            TraceCore.growthSince(windowSecs: windowSecs)
+        }.value
+    }
+    // 短窗精确重扫：对关注目录 live rescan 与最近历史点位相减（显式用户操作）。
+    private static func fetchGrowthLive(_ windowSecs: Int64) async -> [GrowthItem] {
+        await Task.detached(priority: .userInitiated) {
+            TraceCore.growthRecent(windowSecs: windowSecs)
         }.value
     }
 }

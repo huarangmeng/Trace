@@ -88,6 +88,14 @@ static SOURCES: &[SourceRule] = &[
         explanation: "Yarn 下载缓存。删除后重新安装依赖会重新下载。",
         rel_path: "Library/Caches/Yarn",
     },
+    SourceRule {
+        id: "bun.cache",
+        display_name: "bun Cache",
+        risk: RiskLevel::Safe,
+        regenerable: true,
+        explanation: "bun 全局安装缓存。删除后重新安装依赖会重新下载。",
+        rel_path: ".bun/install/cache",
+    },
     // ---- Rust / iOS 包管理 / Homebrew ----
     SourceRule {
         id: "cargo.registry_cache",
@@ -112,5 +120,14 @@ static SOURCES: &[SourceRule] = &[
         regenerable: true,
         explanation: "Homebrew 下载的安装包缓存。删除不影响已安装的软件。",
         rel_path: "Library/Caches/Homebrew",
+    },
+    // ---- Docker ----
+    SourceRule {
+        id: "docker.cache",
+        display_name: "Docker Desktop Cache",
+        risk: RiskLevel::Safe,
+        regenerable: true,
+        explanation: "Docker Desktop 缓存。删除不影响镜像/容器/卷，重启后按需重建。",
+        rel_path: "Library/Caches/com.docker.docker",
     },
 ];

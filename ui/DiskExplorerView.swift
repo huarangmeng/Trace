@@ -534,6 +534,8 @@ struct DiskExplorerView: View {
     @State private var showFilters = false
     /// 点开某文件查看基础信息（辅助删除决策）。nil 表示未打开。
     @State private var detailEntry: DirEntryInfo? = nil
+    /// 是否打开「空间扫描」（大文件/重复文件）覆盖层。
+    @State private var showScan = false
 
     init(root: String = NSHomeDirectory(), onClose: @escaping () -> Void) {
         _model = StateObject(wrappedValue: DiskExplorerModel(root: root))
@@ -590,8 +592,26 @@ struct DiskExplorerView: View {
                 }
                 .transition(.opacity.combined(with: .scale(scale: 0.97)))
             }
+
+            // 空间扫描覆盖层：大文件 / 重复文件。删除后浏览器缓存整体失效，
+            // 关闭时重扫当前层以反映变化。
+            if showScan {
+                Color.black.opacity(0.25)
+                    .ignoresSafeArea()
+                    .onTapGesture { closeScan() }
+                DiskScanView(root: model.path) { closeScan() }
+                    .transition(.opacity.combined(with: .scale(scale: 0.97)))
+            }
         }
         .animation(.easeInOut(duration: 0.2), value: detailEntry?.id)
+        .animation(.easeInOut(duration: 0.2), value: showScan)
+    }
+
+    /// 关闭空间扫描：清理浏览器缓存（可能已删文件）并重扫当前层。
+    private func closeScan() {
+        showScan = false
+        DiskListingCache.shared.invalidateAffected(by: [model.path])
+        model.enter(model.path)
     }
 
     private var header: some View {
@@ -605,6 +625,14 @@ struct DiskExplorerView: View {
             Spacer()
             Text("磁盘浏览器").font(.headline)
             Spacer()
+
+            Button {
+                showScan = true
+            } label: {
+                Image(systemName: "sparkle.magnifyingglass")
+            }
+            .buttonStyle(.borderless)
+            .help("扫描当前目录的大文件 / 重复文件")
 
             Button {
                 model.enter(model.path)

@@ -86,10 +86,20 @@ fn classifies_other() {
 fn idle_only_for_long_lived_daemons() {
     // 长存活的 Gradle Daemon 视为疑似空闲。
     assert!(is_probably_idle(ProcKind::GradleDaemon, 7200, 3600));
+    // 长存活的 Simulator 也视为疑似未使用。
+    assert!(is_probably_idle(ProcKind::Simulator, 7200, 3600));
     // 刚启动的不算。
     assert!(!is_probably_idle(ProcKind::GradleDaemon, 60, 3600));
-    // 非 daemon 类别不参与该判定。
+    // 非 daemon / 非 Simulator 类别不参与该判定。
     assert!(!is_probably_idle(ProcKind::Node, 99999, 3600));
+}
+
+#[test]
+fn idle_simulator_is_safe_to_terminate() {
+    // 长存活疑似未使用的 Simulator：可安全终止以释放内存。
+    let a = assess_terminate(ProcKind::Simulator, DEFAULT_IDLE_THRESHOLD_SECS + 1);
+    assert_eq!(a.risk, TerminateRisk::Safe);
+    assert!(!a.requires_confirm());
 }
 
 #[test]

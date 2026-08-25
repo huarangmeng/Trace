@@ -94,9 +94,14 @@ pub fn classify(proc: &RawProc) -> ProcKind {
 /// 判定某进程是否"疑似空闲"：存活时间超过阈值。
 ///
 /// 说明：libproc 无直接"最近任务时间"，M2 先用**存活时长**作为空闲的近似
-/// 信号（配合类别），供"终止空闲 Daemon"的提示。真正的"N 小时无任务"
-/// 需结合 CPU 时间采样，留待后续增强。
+/// 信号（配合类别），供"终止空闲 Daemon / 未使用 Simulator"的提示。真正的
+/// "N 小时无任务"需结合 CPU 时间采样，留待后续增强。
+///
+/// 覆盖类别：构建 daemon（Gradle/Kotlin）+ Simulator 运行时。三者都可安全终止，
+/// 下次构建/启动模拟器时自动重建，不影响源码与已安装内容。
 pub fn is_probably_idle(kind: ProcKind, uptime_secs: u64, idle_threshold_secs: u64) -> bool {
-    matches!(kind, ProcKind::GradleDaemon | ProcKind::KotlinDaemon)
-        && uptime_secs >= idle_threshold_secs
+    matches!(
+        kind,
+        ProcKind::GradleDaemon | ProcKind::KotlinDaemon | ProcKind::Simulator
+    ) && uptime_secs >= idle_threshold_secs
 }

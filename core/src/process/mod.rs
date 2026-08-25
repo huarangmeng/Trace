@@ -73,6 +73,17 @@ pub fn assess_terminate(kind: ProcKind, uptime_secs: u64) -> TerminateAssessment
                 ),
             }
         }
+        // 疑似未使用的 Simulator：安全，重启模拟器即可恢复，不丢已安装内容。
+        ProcKind::Simulator
+            if is_probably_idle(kind, uptime_secs, DEFAULT_IDLE_THRESHOLD_SECS) =>
+        {
+            TerminateAssessment {
+                risk: TerminateRisk::Safe,
+                explanation:
+                    "模拟器已开启较久且疑似未使用，可安全终止以释放内存；需要时重新启动即可，不影响已安装的模拟器与数据。"
+                        .to_string(),
+            }
+        }
         // 活跃的构建 daemon：可终止但可能正在跑构建，需审阅。
         ProcKind::GradleDaemon | ProcKind::KotlinDaemon => TerminateAssessment {
             risk: TerminateRisk::Review,

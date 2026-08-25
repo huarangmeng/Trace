@@ -280,7 +280,7 @@ struct MemoryDetailView: View {
             VStack(alignment: .leading, spacing: 3) {
                 Text("可立即释放 ≈ \(humanBytes(model.idleReleasableBytes))")
                     .font(.subheadline.weight(.medium))
-                Text("存在 \(model.idleDaemons.count) 个疑似空闲 Daemon，可安全终止；下次构建自动重建。")
+                Text("存在 \(model.idleDaemons.count) 个疑似空闲的 Daemon / Simulator，可安全终止；下次构建或启动时自动重建。")
                     .font(.caption).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -362,6 +362,22 @@ struct MemorySummaryCard: View {
                 dimension("App", memory.app)
                 dimension("Wired", memory.wired)
                 dimension("Compressed", memory.compressed)
+                dimension("Cached", memory.cached)
+            }
+            if memory.swapUsed > 0 || memory.swapTotal > 0 {
+                Divider().padding(.vertical, 1)
+                HStack(spacing: 4) {
+                    Image(systemName: "arrow.left.arrow.right.circle")
+                        .font(.caption2).foregroundStyle(.secondary)
+                    Text("Swap")
+                        .font(.caption2).foregroundStyle(.secondary)
+                    Spacer()
+                    Text(memory.swapTotal == 0
+                        ? humanBytes(memory.swapUsed)
+                        : "\(humanBytes(memory.swapUsed)) / \(humanBytes(memory.swapTotal))")
+                        .font(.caption.weight(.medium)).monospacedDigit()
+                        .foregroundStyle(memory.swapUsed > 0 ? .primary : .secondary)
+                }
             }
         }
         .padding(12)

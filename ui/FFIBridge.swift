@@ -440,6 +440,26 @@ struct GrowthItem: Identifiable {
     }
 }
 
+// MARK: - 大文件 / 重复文件扫描（P2）
+
+/// 一个大文件条目：路径 + 占用。
+struct LargeFileItem: Identifiable {
+    let id = UUID()
+    let path: String
+    let bytes: UInt64
+    var name: String { (path as NSString).lastPathComponent }
+}
+
+/// 一组内容完全一致的重复文件（哈希 + 逐字节校验，零误判）。
+/// `reclaimable` = 该组保留 1 份后可回收的体积（= size × (count-1)）。
+struct DuplicateGroup: Identifiable {
+    let id = UUID()
+    let fileSize: UInt64       // 单个文件体积
+    let reclaimable: UInt64    // 可回收体积
+    let paths: [String]        // 组内全部路径（>= 2）
+    var count: Int { paths.count }
+}
+
 // MARK: - 定时采集调度
 
 /// 一次采集心跳的触发来源（对齐 Rust snapshot::TickReason::from_code）。
@@ -724,6 +744,38 @@ enum TraceCore {
     static func deletePath(_ path: String, confirm: Bool) -> DiskDeleteResult {
         let code = disk_delete(path, confirm)
         return DiskDeleteResult(rawValue: code) ?? .ioError
+    }
+
+    /// 扫描 path 下最大的 topN 个文件（>= minSize），按体积降序。有界、低内存。
+    static func largeFiles(_ path: String, topN: UInt32 = 100, minSize: UInt64 = 100 * 1024 * 1024) -> [LargeFileItem] {
+        let r = disk_large_files(path, topN, minSize)
+        let n = r.count()
+        var out: [LargeFileItem] = []
+        out.reserveCapacity(Int(n))
+        for i in 0..<n {
+            out.append(LargeFileItem(path: r.path(i).toString(), bytes: r.bytes(i)))
+        }
+        return out
+    }
+
+    /// 扫描 path 下内容完全一致的重复文件组（>= minSize），按可回收体积降序。
+    static func duplicates(_ path: String, minSize: UInt64 = 1024 * 1024) -> [DuplicateGroup] {
+        let r = disk_duplicates(path, minSize)
+        let groups = r.group_count()
+        var out: [DuplicateGroup] = []
+        out.reserveCapacity(Int(groups))
+        for g in 0..<groups {
+            let pc = r.group_path_count(g)
+            var paths: [String] = []
+            paths.reserveCapacity(Int(pc))
+            for i in 0..<pc { paths.append(r.group_path(g, i).toString()) }
+            out.append(DuplicateGroup(
+                fileSize: r.group_size(g),
+                reclaimable: r.group_reclaimable(g),
+                paths: paths
+            ))
+        }
+        return out
     }
 }
 

@@ -42,6 +42,53 @@ struct GrowthSection: View {
                 model.analyzeGrowth()
             }
 
+            // 自定义窗口：调节小时数（仅 .custom 显示）。
+            if model.growthWindow == .custom {
+                HStack(spacing: 8) {
+                    Text("窗口")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Slider(value: $model.customWindowHours, in: 1...168, step: 1)
+                        .onChange(of: model.customWindowHours) { _, _ in
+                            model.analyzeGrowth()
+                        }
+                    Text(customWindowLabel)
+                        .font(.caption.weight(.medium)).monospacedDigit()
+                        .frame(width: 52, alignment: .trailing)
+                }
+            }
+
+            // 排序维度 + 短窗精确重扫。
+            HStack(spacing: 8) {
+                Picker("排序", selection: $model.growthSort) {
+                    ForEach(GrowthSort.allCases) { s in
+                        Text(s.rawValue).tag(s)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(maxWidth: 160)
+
+                Spacer()
+
+                // 短窗才提供实时重扫（长窗重扫代价大且意义有限）。
+                if model.growthWindow.isShort {
+                    Button {
+                        model.rescanRecent()
+                    } label: {
+                        if model.rescanning {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Label("精确重扫", systemImage: "arrow.triangle.2.circlepath")
+                                .labelStyle(.titleAndIcon)
+                        }
+                    }
+                    .buttonStyle(.borderless)
+                    .controlSize(.small)
+                    .disabled(model.rescanning || model.collecting)
+                    .help("对关注目录实时重扫，消除整点相减的相位误差（更准，稍慢）")
+                }
+            }
+
             // 最近一次采集状态（手动/自动都会更新）。
             if let tick = model.lastTick, !model.collecting {
                 Label(tick.statusMessage, systemImage: tick.didRecord ? "checkmark.circle" : "info.circle")
@@ -79,7 +126,7 @@ struct GrowthSection: View {
                 Button {
                     onOpenPath(item.path)
                 } label: {
-                    GrowthRow(item: item, maxDelta: maxDelta)
+                    GrowthRow(item: item, maxValue: maxValue, sort: model.growthSort)
                 }
                 .buttonStyle(.plain)
                 .help("在磁盘浏览器中打开 \(item.path)")
@@ -87,19 +134,33 @@ struct GrowthSection: View {
         }
     }
 
-    // 取增长量 TOP（面板紧凑，最多 6 条）。
+    // 取当前排序维度的 TOP（面板紧凑，最多 6 条）。
     private var rankedTop: [GrowthItem] {
-        Array(model.growth.prefix(6))
+        Array(model.sortedGrowth.prefix(6))
     }
-    private var maxDelta: Int64 {
-        model.growth.first?.delta ?? 1
+    // 占比条的分母：增长量维度用最大增长，占用维度用最大占用。
+    private var maxValue: Int64 {
+        switch model.growthSort {
+        case .delta:
+            return model.sortedGrowth.first?.delta ?? 1
+        case .occupancy:
+            return Int64(model.sortedGrowth.first?.newSize ?? 1)
+        }
+    }
+
+    // 自定义窗口时长的紧凑标签（小于 48h 用小时，否则用天）。
+    private var customWindowLabel: String {
+        let h = Int(model.customWindowHours)
+        if h < 48 { return "\(h) 小时" }
+        return "\(h / 24) 天"
     }
 }
 
-/// 单行增长条目：名称 + 增长量 + 相对占比条。
+/// 单行增长条目：名称 + 增长量/当前占用 + 相对占比条。
 struct GrowthRow: View {
     let item: GrowthItem
-    let maxDelta: Int64
+    let maxValue: Int64
+    let sort: GrowthSort
 
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
@@ -108,19 +169,28 @@ struct GrowthRow: View {
                     .font(.subheadline)
                     .lineLimit(1).truncationMode(.middle)
                 Spacer()
-                Text("+\(humanBytes(UInt64(item.delta)))")
-                    .font(.system(.subheadline, design: .rounded).weight(.semibold))
-                    .foregroundStyle(.orange)
-                    .monospacedDigit()
+                // 占用维度显示当前占用（并附带增长量小字），增长维度突出 +增长量。
+                if sort == .occupancy {
+                    Text(humanBytes(item.newSize))
+                        .font(.system(.subheadline, design: .rounded).weight(.semibold))
+                        .monospacedDigit()
+                    Text("+\(humanBytes(UInt64(item.delta)))")
+                        .font(.caption2).foregroundStyle(.orange).monospacedDigit()
+                } else {
+                    Text("+\(humanBytes(UInt64(item.delta)))")
+                        .font(.system(.subheadline, design: .rounded).weight(.semibold))
+                        .foregroundStyle(.orange)
+                        .monospacedDigit()
+                }
                 Image(systemName: "chevron.right")
                     .font(.caption2)
                     .foregroundStyle(.tertiary)
             }
-            // 相对最大增长的占比条，直观看出谁涨最多。
+            // 相对最大值的占比条，直观看出谁最突出。
             GeometryReader { geo in
                 ZStack(alignment: .leading) {
                     Capsule().fill(.quaternary).frame(height: 4)
-                    Capsule().fill(.orange)
+                    Capsule().fill(sort == .occupancy ? Color.blue : Color.orange)
                         .frame(width: geo.size.width * ratio, height: 4)
                 }
             }
@@ -134,7 +204,8 @@ struct GrowthRow: View {
     }
 
     private var ratio: CGFloat {
-        guard maxDelta > 0 else { return 0 }
-        return CGFloat(item.delta) / CGFloat(maxDelta)
+        guard maxValue > 0 else { return 0 }
+        let v = sort == .occupancy ? Int64(item.newSize) : item.delta
+        return CGFloat(v) / CGFloat(maxValue)
     }
 }
