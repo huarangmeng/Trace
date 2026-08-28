@@ -21,10 +21,18 @@ final class DiskScanModel: ObservableObject {
     @Published var scanning = false
     @Published var largeFiles: [LargeFileItem] = []
     @Published var duplicates: [DuplicateGroup] = []
+    /// 大文件是否直接命中了浏览缓存（方案 B），用于给用户一句"来自已扫结果"的说明。
+    @Published var largeFromCache = false
     /// 已扫描过的模式（避免切回已扫的 tab 再次重扫）。
     private var scanned: Set<DiskScanMode> = []
     @Published var lastMessage: String? = nil
     @Published var deleting = false
+
+    /// 大文件流式扫描句柄：与磁盘浏览器共用同一条流式管线（一次遍历、两处呈现）。
+    /// 切走/关闭/重扫会取消它，避免旧扫描继续抢盘。
+    private var largeScan: DiskScanJob?
+    /// 大文件扫描代次：切 tab/重扫自增，旧轮询据此丢弃。
+    private var largeGen = 0
 
     init(root: String) { self.root = root }
 
@@ -39,6 +47,14 @@ final class DiskScanModel: ObservableObject {
     /// 进入或切换 tab 时按需扫描（已扫过的 tab 不重扫）。
     func scanIfNeeded() {
         guard !scanned.contains(mode) else { return }
+        // 方案 B：大文件优先复用浏览该目录时已算好的缓存，命中则秒出、无需全量重扫。
+        if mode == .large, let cached = DiskScanModel.cachedLarge(root) {
+            largeFiles = cached
+            largeFromCache = true
+            scanning = false
+            scanned.insert(.large)
+            return
+        }
         rescan()
     }
 
@@ -46,19 +62,49 @@ final class DiskScanModel: ObservableObject {
     func rescan() {
         let target = mode
         let path = root
-        scanning = true
         lastMessage = nil
-        Task {
-            switch target {
-            case .large:
-                let items = await Self.fetchLarge(path)
-                if self.mode == target { self.largeFiles = items }
-            case .duplicate:
+        switch target {
+        case .large:
+            startLargeScan(path)
+        case .duplicate:
+            scanning = true
+            Task {
                 let groups = await Self.fetchDuplicates(path)
                 if self.mode == target { self.duplicates = groups }
+                self.scanned.insert(target)
+                if self.mode == target { self.scanning = false }
             }
-            self.scanned.insert(target)
-            if self.mode == target { self.scanning = false }
+        }
+    }
+
+    /// 大文件流式扫描：走磁盘浏览器同款可取消流式管线，边扫边冒出榜单；扫描完成
+    /// 时 Rust 侧会同步把本层条目 + 大文件回填各自缓存（双向互通）。
+    private func startLargeScan(_ path: String) {
+        largeScan?.cancel()
+        largeGen += 1
+        let gen = largeGen
+        scanning = true
+        largeFromCache = false
+        // 无历史时先清空，避免展示上一目录的旧榜；有缓存则保留直到新数据冒出。
+        if largeFiles.isEmpty { largeFiles = [] }
+
+        let scan = TraceCore.startDirScan(path)
+        largeScan = scan
+        Task {
+            while !scan.isDone {
+                if gen != self.largeGen { scan.cancel(); return }
+                let partial = scan.largeFiles()
+                if !partial.isEmpty {
+                    withAnimation(.easeInOut(duration: 0.25)) { self.largeFiles = partial }
+                }
+                try? await Task.sleep(for: .milliseconds(200))
+            }
+            guard gen == self.largeGen else { return }
+            // 完成：读取最终榜单（Rust 已回填缓存，供浏览器/后续复用）。
+            self.largeFiles = scan.largeFiles()
+            self.scanned.insert(.large)
+            self.scanning = false
+            if self.largeScan === scan { self.largeScan = nil }
         }
     }
 
@@ -84,11 +130,20 @@ final class DiskScanModel: ObservableObject {
         }.value
     }
 
+    /// 关闭面板时取消进行中的大文件流式扫描，避免后台继续抢盘。
+    func cancelScans() {
+        largeGen += 1
+        largeScan?.cancel()
+        largeScan = nil
+    }
+
     // MARK: 后台纯函数
 
-    private static func fetchLarge(_ path: String) async -> [LargeFileItem] {
-        await Task.detached(priority: .userInitiated) { TraceCore.largeFiles(path) }.value
+    /// 同步读取进程内缓存的大文件榜（方案 B）；命中即可秒出，不触发全量扫描。
+    static func cachedLarge(_ path: String) -> [LargeFileItem]? {
+        TraceCore.largeFilesCached(path)
     }
+
     private static func fetchDuplicates(_ path: String) async -> [DuplicateGroup] {
         await Task.detached(priority: .userInitiated) { TraceCore.duplicates(path) }.value
     }
@@ -150,10 +205,15 @@ struct DiskScanView: View {
                     .padding(.horizontal, 14).padding(.vertical, 6)
             }
         }
-        .frame(width: 380)
-        .frame(minHeight: 460, maxHeight: 660)
-        .background(.background)
+        .frame(width: 360)
+        .frame(minHeight: 360, maxHeight: 520)
+        // 作为覆盖层呈现，需自带不透明背景 + 圆角 + 阴影，否则下层列表会透上来（对齐 FileInfoView）。
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
+        .clipShape(RoundedRectangle(cornerRadius: 14))
+        .shadow(color: .black.opacity(0.25), radius: 20, y: 8)
+        .padding(20)
         .onAppear { model.scanIfNeeded() }
+        .onDisappear { model.cancelScans() }
         .confirmationDialog(
             "删除选中的 \(pendingDelete.count) 项？",
             isPresented: $showDeleteConfirm,
@@ -198,6 +258,14 @@ struct DiskScanView: View {
                 HStack {
                     Text(root.isEmpty ? "/" : (root as NSString).lastPathComponent)
                         .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    // 大文件命中浏览缓存：给一句"来自已扫结果"，并提示可重扫刷新。
+                    if model.mode == .large && model.largeFromCache && !model.scanning {
+                        Text("来自已扫结果")
+                            .font(.caption2)
+                            .padding(.horizontal, 5).padding(.vertical, 1)
+                            .background(Color.accentColor.opacity(0.15), in: Capsule())
+                            .foregroundStyle(Color.accentColor)
+                    }
                     Spacer()
                     if !model.scanning && reclaimableHint > 0 {
                         Text(model.mode == .large ? "合计 \(humanBytes(reclaimableHint))"
@@ -207,13 +275,22 @@ struct DiskScanView: View {
                 }
                 .padding(.horizontal, 14).padding(.top, 8)
 
-                if model.scanning {
+                // 大文件是流式的：扫描中也展示已冒出的部分榜单（顶部一行"扫描中"），
+                // 不再整屏干等。重复文件非流式，保留占位。
+                if model.mode == .large {
+                    if model.scanning {
+                        HStack(spacing: 6) {
+                            ProgressView().controlSize(.mini)
+                            Text("扫描中…边扫边显示，越大的越先稳定")
+                                .font(.caption2).foregroundStyle(.secondary)
+                        }
+                        .padding(.horizontal, 14)
+                    }
+                    largeContent
+                } else if model.scanning {
                     scanningPlaceholder
                 } else {
-                    switch model.mode {
-                    case .large: largeContent
-                    case .duplicate: duplicateContent
-                    }
+                    duplicateContent
                 }
             }
             .padding(.bottom, 12)
@@ -236,7 +313,14 @@ struct DiskScanView: View {
     @ViewBuilder
     private var largeContent: some View {
         if model.largeFiles.isEmpty {
-            emptyHint("未发现 ≥ 100 MB 的大文件")
+            // 扫描中且暂无结果：不下"未发现"的结论，避免误导。
+            if model.scanning {
+                Text("正在查找大文件…")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity).padding(.vertical, 26)
+            } else {
+                emptyHint("未发现 ≥ 100 MB 的大文件")
+            }
         } else {
             ForEach(model.largeFiles) { item in
                 LargeFileRow(item: item) { requestDelete([item.path]) }

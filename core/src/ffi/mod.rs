@@ -8,9 +8,9 @@
 
 use crate::cleaner::{self, assess, delete_path, CleanPlan, DeleteAssessment};
 use crate::disk::{
-    child_dir_names, find_duplicates, find_large_files, list_dir, list_dir_shallow,
-    list_dir_streaming, scan, volume_usage, DirEntry, DuplicateGroup, FlatTree, LargeFile,
-    ScanConfig, ScanProgress, ScanStats,
+    child_dir_names, find_duplicates, find_large_files, get_large_files, list_dir,
+    list_dir_shallow, list_dir_streaming, scan, volume_usage, DirEntry, DuplicateGroup, FlatTree,
+    LargeFile, ScanConfig, ScanProgress, ScanStats, DEFAULT_MIN_SIZE, DEFAULT_TOP_N,
 };
 use crate::health_number;
 use crate::memory::MemoryOverview;
@@ -121,6 +121,10 @@ mod ffi {
         // 流式进度：已累计字节 / 已处理文件数（用于"统计中 N 项 · X GB"）。
         fn scan_progress_bytes(&self) -> u64;
         fn scan_progress_files(&self) -> u64;
+        // 同趟遍历流式产出的 top-N 大文件（「大文件」空间扫描共用这一句柄，边扫边显示）。
+        fn scan_large_count(&self) -> u32;
+        fn scan_large_path(&self, i: u32) -> String;
+        fn scan_large_bytes(&self, i: u32) -> u64;
     }
 
     // 直接子目录名（opaque，廉价）：只 read_dir 一层，不扫子树、不算体积。
@@ -172,8 +176,12 @@ mod ffi {
     extern "Rust" {
         type LargeFilesResult;
 
-        // 扫 path，取最大的 top_n 个 size>=min_size 的文件。
+        // 扫 path，取最大的 top_n 个 size>=min_size 的文件（全量遍历，慢）。
         fn disk_large_files(path: &str, top_n: u32, min_size: u64) -> LargeFilesResult;
+        // 只读进程内缓存（方案 B：浏览该目录时已顺手算出）。命中则秒出，
+        // 未命中 found()=false，由 UI 决定是否触发一次全量扫描。
+        fn disk_large_files_cached(path: &str) -> LargeFilesResult;
+        fn found(&self) -> bool;
         fn count(&self) -> u32;
         fn path(&self, index: u32) -> String;
         fn bytes(&self, index: u32) -> u64;
@@ -511,6 +519,9 @@ struct DirScanState {
     /// 实时列表：流式扫描过程中周期性写入的**部分结果**，完成时写入完整结果。
     /// UI 轮询读取这里即可"边扫边长出来"。`complete` 标记是否已是最终完整结果。
     entries: Mutex<Vec<DirEntry>>,
+    /// 同一趟遍历顺手算出的 top-N 大文件（流式写入）。磁盘浏览器与「大文件」
+    /// 空间扫描共用这一个句柄：一次遍历，两处流式呈现，完成时回填两个缓存。
+    large: Mutex<Vec<LargeFile>>,
     /// entries 是否已是最终完整结果（取消时保持 false，避免污染缓存）。
     complete: AtomicBool,
     done: AtomicBool,
@@ -594,6 +605,30 @@ impl DirScanHandle {
     fn scan_progress_files(&self) -> u64 {
         self.state.progress_files.load(Ordering::Relaxed)
     }
+
+    // ---- 同趟遍历流式产出的 top-N 大文件（供「大文件」空间扫描共用这一句柄）----
+
+    fn scan_large_count(&self) -> u32 {
+        self.state.large.lock().map(|g| g.len() as u32).unwrap_or(0)
+    }
+
+    fn scan_large_path(&self, i: u32) -> String {
+        self.state
+            .large
+            .lock()
+            .ok()
+            .and_then(|g| g.get(i as usize).map(|f| f.path.to_string_lossy().into_owned()))
+            .unwrap_or_default()
+    }
+
+    fn scan_large_bytes(&self, i: u32) -> u64 {
+        self.state
+            .large
+            .lock()
+            .ok()
+            .and_then(|g| g.get(i as usize).map(|f| f.size_bytes))
+            .unwrap_or(0)
+    }
 }
 
 impl Drop for DirScanHandle {
@@ -607,6 +642,7 @@ fn disk_list_start(path: &str) -> DirScanHandle {
     let cancel = Arc::new(AtomicBool::new(false));
     let state = Arc::new(DirScanState {
         entries: Mutex::new(Vec::new()),
+        large: Mutex::new(Vec::new()),
         complete: AtomicBool::new(false),
         done: AtomicBool::new(false),
         cancel: Arc::clone(&cancel),
@@ -617,8 +653,9 @@ fn disk_list_start(path: &str) -> DirScanHandle {
     let path = PathBuf::from(path);
 
     std::thread::spawn(move || {
-        // 流式扫描：过程中周期性把部分结果 + 进度写入共享状态，UI 轮询即可增量刷新。
-        let publish = |partial: Vec<DirEntry>, progress: ScanProgress| {
+        // 流式扫描：过程中周期性把部分条目 + 部分大文件 + 进度写入共享状态，
+        // UI 轮询即可增量刷新——磁盘浏览器与「大文件」空间扫描都能边扫边长出来。
+        let publish = |partial: Vec<DirEntry>, large: Vec<LargeFile>, progress: ScanProgress| {
             worker_state
                 .progress_bytes
                 .store(progress.total_bytes, Ordering::Relaxed);
@@ -628,9 +665,19 @@ fn disk_list_start(path: &str) -> DirScanHandle {
             if let Ok(mut slot) = worker_state.entries.lock() {
                 *slot = partial;
             }
+            if let Ok(mut slot) = worker_state.large.lock() {
+                *slot = large;
+            }
         };
         let result = list_dir_streaming(&path, cancel, publish);
-        if let Some(entries) = result {
+        if let Some(outcome) = result {
+            // 双向互通：同一趟遍历既产出本层条目（浏览器），又产出 top-N 大文件
+            //（空间扫描）。完成时把两份结果都回填各自缓存，另一功能直接命中、零重扫。
+            crate::disk::put_large_files(&path, outcome.large_files.clone());
+            if let Ok(mut slot) = worker_state.large.lock() {
+                *slot = outcome.large_files;
+            }
+            let entries = outcome.entries;
             // 先原子持久化，再发布完成结果：下次启动可直接命中同一份完整数据。
             let _ = crate::snapshot::store_browser_listing(&path, &entries);
             if let Ok(mut slot) = worker_state.entries.lock() {
@@ -789,6 +836,7 @@ fn disk_delete(path: &str, confirm: bool) -> u32 {
     let outcome = delete_path(&path, confirm);
     if outcome == crate::cleaner::DeleteOutcome::Deleted {
         crate::snapshot::invalidate_browser_cache_related(&path);
+        crate::disk::invalidate_related(&path);
     }
     outcome.code()
 }
@@ -797,9 +845,14 @@ fn disk_delete(path: &str, confirm: bool) -> u32 {
 
 pub struct LargeFilesResult {
     files: Vec<LargeFile>,
+    /// 缓存查询是否命中（`disk_large_files` 恒 true；缓存版未命中为 false）。
+    found: bool,
 }
 
 impl LargeFilesResult {
+    fn found(&self) -> bool {
+        self.found
+    }
     fn count(&self) -> u32 {
         self.files.len() as u32
     }
@@ -818,9 +871,37 @@ impl LargeFilesResult {
 }
 
 fn disk_large_files(path: &str, top_n: u32, min_size: u64) -> LargeFilesResult {
-    let cfg = ScanConfig::new(PathBuf::from(path));
+    let dir = PathBuf::from(path);
+    // 方案 B：请求与浏览遍历同参时，优先复用浏览时已算好的缓存，避免重扫。
+    if top_n as usize == DEFAULT_TOP_N && min_size == DEFAULT_MIN_SIZE {
+        if let Some(entry) = get_large_files(&dir) {
+            return LargeFilesResult {
+                files: entry.files,
+                found: true,
+            };
+        }
+    }
+    let cfg = ScanConfig::new(dir.clone());
     let files = find_large_files(&cfg, top_n as usize, min_size);
-    LargeFilesResult { files }
+    // 全量扫的结果同样回填缓存（同参时），供后续复用。
+    if top_n as usize == DEFAULT_TOP_N && min_size == DEFAULT_MIN_SIZE {
+        crate::disk::put_large_files(&dir, files.clone());
+    }
+    LargeFilesResult { files, found: true }
+}
+
+/// 只读进程内缓存：命中则秒出（浏览该目录时已顺手算出），未命中 found=false。
+fn disk_large_files_cached(path: &str) -> LargeFilesResult {
+    match get_large_files(&PathBuf::from(path)) {
+        Some(entry) => LargeFilesResult {
+            files: entry.files,
+            found: true,
+        },
+        None => LargeFilesResult {
+            files: Vec::new(),
+            found: false,
+        },
+    }
 }
 
 // ---- 重复文件 ----

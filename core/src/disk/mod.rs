@@ -19,6 +19,7 @@ mod explorer;
 mod index;
 mod large_files;
 mod model;
+mod scan_cache;
 mod scanner;
 mod volume;
 mod walk;
@@ -26,11 +27,16 @@ mod walk;
 pub use duplicates::{find_duplicates, DuplicateGroup};
 pub use explorer::{
     child_dir_names, classify, list_dir, list_dir_cancellable, list_dir_shallow,
-    list_dir_streaming, Category, DirEntry, ScanProgress,
+    list_dir_streaming, Category, DirEntry, ScanProgress, StreamOutcome,
 };
 pub use index::{DeltaKind, DirDelta, DirIndex};
-pub use large_files::{find_large_files, LargeFile};
+pub use large_files::{
+    find_large_files, LargeFile, TopNCollector, DEFAULT_MIN_SIZE, DEFAULT_TOP_N,
+};
 pub use model::{DirNode, FlatNode, FlatTree, ScanConfig, ScanStats};
+pub use scan_cache::{
+    get_large_files, invalidate_related, put_large_files, LargeFilesCacheEntry,
+};
 pub use scanner::scan;
 pub use volume::{volume_usage, VolumeUsage};
 

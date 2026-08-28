@@ -274,6 +274,18 @@ final class DiskScanJob {
         readSnapshot(computed: true)
     }
 
+    /// 同一趟遍历流式产出的 top-N 大文件（边扫边增长）。磁盘浏览器与「大文件」
+    /// 空间扫描共用这一个句柄：一次遍历，两处流式呈现。
+    func largeFiles() -> [LargeFileItem] {
+        let n = handle.scan_large_count()
+        var out: [LargeFileItem] = []
+        out.reserveCapacity(Int(n))
+        for i in 0..<n {
+            out.append(LargeFileItem(path: handle.scan_large_path(i).toString(), bytes: handle.scan_large_bytes(i)))
+        }
+        return out
+    }
+
     /// 扫描中的部分结果：目录合计仍在累计，标记 sizeComputed=false 以便 UI 显示占位。
     func partialResult() -> [DirEntryInfo] {
         readSnapshot(computed: false)
@@ -749,6 +761,18 @@ enum TraceCore {
     /// 扫描 path 下最大的 topN 个文件（>= minSize），按体积降序。有界、低内存。
     static func largeFiles(_ path: String, topN: UInt32 = 100, minSize: UInt64 = 100 * 1024 * 1024) -> [LargeFileItem] {
         let r = disk_large_files(path, topN, minSize)
+        return readLargeFiles(r)
+    }
+
+    /// 只读进程内缓存的大文件榜（方案 B：浏览该目录时已顺手算出）。
+    /// 命中返回列表；未命中返回 nil，由 UI 决定是否触发一次全量扫描。
+    static func largeFilesCached(_ path: String) -> [LargeFileItem]? {
+        let r = disk_large_files_cached(path)
+        guard r.found() else { return nil }
+        return readLargeFiles(r)
+    }
+
+    private static func readLargeFiles(_ r: LargeFilesResultRef) -> [LargeFileItem] {
         let n = r.count()
         var out: [LargeFileItem] = []
         out.reserveCapacity(Int(n))

@@ -13,6 +13,11 @@ use std::path::PathBuf;
 use super::model::ScanConfig;
 use super::walk::{walk_parallel, WalkEvent};
 
+/// 大文件识别的默认参数：与"空间扫描"UI 请求一致，使浏览器遍历顺手算出的
+/// top-N 缓存能直接服务空间扫描（见 disk::scan_cache）。
+pub const DEFAULT_TOP_N: usize = 100;
+pub const DEFAULT_MIN_SIZE: u64 = 100 * 1024 * 1024; // 100 MB
+
 /// 一个大文件条目。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LargeFile {
@@ -40,11 +45,92 @@ impl PartialOrd for HeapItem {
     }
 }
 
+/// 有界 top-N 大文件收集器：内存与 N 相关、与文件总数无关（低内存硬指标）。
+///
+/// 抽出来让「磁盘浏览器的整子树遍历」与「空间扫描」共用同一套 top-N 逻辑——
+/// 浏览某目录时的那趟遍历顺手喂给它，结果缓存后空间扫描可直接复用（方案 B：
+/// 一次遍历，多个消费者）。调用方负责 `(dev,ino)` 去重后再 `offer`。
+pub struct TopNCollector {
+    top_n: usize,
+    min_size: u64,
+    heap: BinaryHeap<Reverse<HeapItem>>,
+}
+
+impl TopNCollector {
+    pub fn new(top_n: usize, min_size: u64) -> Self {
+        Self {
+            top_n,
+            min_size,
+            heap: BinaryHeap::new(),
+        }
+    }
+
+    /// 是否启用（top_n==0 表示不收集，用于"浏览时不额外算大文件"的开关）。
+    pub fn is_enabled(&self) -> bool {
+        self.top_n > 0
+    }
+
+    /// 该体积是否可能进入 top-N（供调用方在 `offer` 前避免不必要的 path 克隆）。
+    pub fn accepts(&self, size: u64) -> bool {
+        if self.top_n == 0 || size < self.min_size {
+            return false;
+        }
+        if self.heap.len() < self.top_n {
+            return true;
+        }
+        // 堆满：仅当比当前第 N 大（堆顶最小值）更大才可能入选。
+        self.heap.peek().is_some_and(|Reverse(min)| size > min.size)
+    }
+
+    /// 提交一个（已去重的）文件。仅在 `accepts` 为真时调用最省。
+    pub fn offer(&mut self, path: PathBuf, size: u64) {
+        if self.top_n == 0 || size < self.min_size {
+            return;
+        }
+        if self.heap.len() < self.top_n {
+            self.heap.push(Reverse(HeapItem { size, path }));
+        } else if let Some(Reverse(min)) = self.heap.peek() {
+            if size > min.size {
+                self.heap.pop();
+                self.heap.push(Reverse(HeapItem { size, path }));
+            }
+        }
+    }
+
+    /// 导出为按体积降序的列表。
+    pub fn into_sorted(self) -> Vec<LargeFile> {
+        let mut out: Vec<LargeFile> = self
+            .heap
+            .into_iter()
+            .map(|Reverse(it)| LargeFile {
+                path: it.path,
+                size_bytes: it.size,
+            })
+            .collect();
+        out.sort_by(|a, b| b.size_bytes.cmp(&a.size_bytes));
+        out
+    }
+
+    /// 非消费式快照：按体积降序克隆当前榜单。供流式扫描中途产出部分结果，
+    /// 让「大文件」也能边扫边显示，而无需等整趟遍历结束。
+    pub fn snapshot(&self) -> Vec<LargeFile> {
+        let mut out: Vec<LargeFile> = self
+            .heap
+            .iter()
+            .map(|Reverse(it)| LargeFile {
+                path: it.path.clone(),
+                size_bytes: it.size,
+            })
+            .collect();
+        out.sort_by(|a, b| b.size_bytes.cmp(&a.size_bytes));
+        out
+    }
+}
+
 /// 找出 `config.root` 下最大的 `top_n` 个文件（size >= min_size）。
 /// 返回按体积降序排列的列表。
 pub fn find_large_files(config: &ScanConfig, top_n: usize, min_size: u64) -> Vec<LargeFile> {
-    // 最小堆：堆顶是当前 top-N 中最小的。堆容量恒 <= top_n。
-    let mut heap: BinaryHeap<Reverse<HeapItem>> = BinaryHeap::new();
+    let mut collector = TopNCollector::new(top_n, min_size);
     let mut seen: HashSet<(u64, u64)> = HashSet::new();
 
     if top_n == 0 {
@@ -67,26 +153,9 @@ pub fn find_large_files(config: &ScanConfig, top_n: usize, min_size: u64) -> Vec
             if ino != 0 && nlink > 1 && !seen.insert((dev, ino)) {
                 return;
             }
-            if heap.len() < top_n {
-                heap.push(Reverse(HeapItem { size, path }));
-            } else if let Some(Reverse(min)) = heap.peek() {
-                // 只有比当前第 N 大还大才替换，保持有界。
-                if size > min.size {
-                    heap.pop();
-                    heap.push(Reverse(HeapItem { size, path }));
-                }
-            }
+            collector.offer(path, size);
         }
     });
 
-    // 堆导出后按体积降序。
-    let mut out: Vec<LargeFile> = heap
-        .into_iter()
-        .map(|Reverse(it)| LargeFile {
-            path: it.path,
-            size_bytes: it.size,
-        })
-        .collect();
-    out.sort_by(|a, b| b.size_bytes.cmp(&a.size_bytes));
-    out
+    collector.into_sorted()
 }

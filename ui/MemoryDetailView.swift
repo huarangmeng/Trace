@@ -92,6 +92,17 @@ final class MemoryDetailModel: ObservableObject {
         procs.filter { selectedPids.contains($0.pid) }.reduce(0) { $0 + $1.rss }
     }
 
+    /// 已选中的进程（按内存降序），供底部"已选 N 项"展开成清单，便于定位是哪几个。
+    var selectedProcs: [ProcInfo] {
+        procs.filter { selectedPids.contains($0.pid) }.sorted { $0.rss > $1.rss }
+    }
+
+    /// 展开某进程所在的应用分组（点已选清单里的某项时用，便于在列表里定位）。
+    func revealGroup(of pid: Int32) {
+        guard let proc = procs.first(where: { $0.pid == pid }) else { return }
+        expandedGroups.insert(proc.appRootPid)
+    }
+
     /// 疑似空闲的 daemon（安全可终止）——用于"终止空闲 Daemon"一键操作与提示。
     var idleDaemons: [ProcInfo] { procs.filter { $0.isIdle } }
     var idleReleasableBytes: UInt64 { idleDaemons.reduce(0) { $0 + $1.rss } }
@@ -196,6 +207,8 @@ struct MemoryDetailView: View {
     let onBack: () -> Void
 
     @State private var showTerminateConfirm = false
+    /// 底部"已选清单"是否展开，方便查看/定位选中的是哪几个进程。
+    @State private var showSelectedList = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -307,36 +320,102 @@ struct MemoryDetailView: View {
         }
     }
 
-    // 底部操作栏：已选合计 + 终止按钮。对齐磁盘浏览器。
+    // 底部操作栏：可展开的已选清单 + 已选合计 + 终止按钮。对齐磁盘浏览器。
     private var selectionBar: some View {
-        HStack(spacing: 10) {
-            if let msg = model.lastMessage {
-                Text(msg).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-            } else {
-                Text("已选 \(model.selectedPids.count) 项 · \(humanBytes(model.selectedBytes))")
-                    .font(.caption).foregroundStyle(.secondary)
+        VStack(spacing: 0) {
+            // 展开态：列出选中的进程，点某项跳去展开其所在分组并定位。
+            if showSelectedList {
+                selectedList
+                Divider()
             }
-            Spacer()
-            if model.terminating {
-                ProgressView().controlSize(.small)
-            }
-            Button("清除选择") { model.selectedPids = [] }
-                .buttonStyle(.borderless)
-                .controlSize(.small)
-            Button("终止") {
-                if model.selectionNeedsConfirm() {
-                    showTerminateConfirm = true
+            HStack(spacing: 10) {
+                if let msg = model.lastMessage {
+                    Text(msg).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                 } else {
-                    model.terminateSelected(confirm: false)
+                    // 点击展开/收起已选清单，方便找到选中的是哪几个。
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.2)) { showSelectedList.toggle() }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: showSelectedList ? "chevron.down" : "chevron.right")
+                                .font(.caption2)
+                            Text("已选 \(model.selectedPids.count) 项 · \(humanBytes(model.selectedBytes))")
+                                .font(.caption)
+                        }
+                        .foregroundStyle(.secondary)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("点击查看选中的进程")
+                }
+                Spacer()
+                if model.terminating {
+                    ProgressView().controlSize(.small)
+                }
+                Button("清除选择") {
+                    model.selectedPids = []
+                    showSelectedList = false
+                }
+                    .buttonStyle(.borderless)
+                    .controlSize(.small)
+                Button("终止") {
+                    if model.selectionNeedsConfirm() {
+                        showTerminateConfirm = true
+                    } else {
+                        model.terminateSelected(confirm: false)
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .tint(.red)
+                .disabled(model.terminating)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+        }
+    }
+
+    // 已选进程清单：名称 + 分类 + pid + 内存，点整行跳去展开所在分组，右侧可单独移除。
+    private var selectedList: some View {
+        ScrollView {
+            VStack(spacing: 2) {
+                ForEach(model.selectedProcs) { proc in
+                    HStack(spacing: 8) {
+                        Image(systemName: "cpu")
+                            .font(.caption2).foregroundStyle(.secondary)
+                            .frame(width: 14)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(proc.name.isEmpty ? "(pid \(proc.pid))" : proc.name)
+                                .font(.caption).lineLimit(1).truncationMode(.middle)
+                            Text(proc.isDevKind ? "\(proc.kindLabel) · pid \(proc.pid)" : "pid \(proc.pid)")
+                                .font(.caption2).foregroundStyle(.tertiary)
+                        }
+                        Spacer(minLength: 4)
+                        Text(humanBytes(proc.rss))
+                            .font(.caption.weight(.medium)).monospacedDigit()
+                            .foregroundStyle(.secondary)
+                        Button {
+                            model.toggle(proc.pid)
+                            if !model.hasSelection { showSelectedList = false }
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.caption).foregroundStyle(.tertiary)
+                        }
+                        .buttonStyle(.plain)
+                        .help("从选择中移除")
+                    }
+                    .padding(.horizontal, 8).padding(.vertical, 4)
+                    .background(.quaternary.opacity(0.3), in: RoundedRectangle(cornerRadius: 6))
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        // 定位：展开该进程所在分组，便于在上方列表里看到它。
+                        withAnimation(.easeInOut(duration: 0.2)) { model.revealGroup(of: proc.pid) }
+                    }
                 }
             }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.small)
-            .tint(.red)
-            .disabled(model.terminating)
+            .padding(.horizontal, 12).padding(.vertical, 8)
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 8)
+        .frame(maxHeight: 180)
     }
 }
 

@@ -18,6 +18,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
+use super::large_files::{LargeFile, TopNCollector, DEFAULT_MIN_SIZE, DEFAULT_TOP_N};
 use super::model::ScanConfig;
 use super::walk::{walk_parallel, walk_parallel_cancellable, WalkEvent};
 
@@ -319,20 +320,34 @@ fn list_dir_impl(dir: &Path, cancel: Option<Arc<AtomicBool>>) -> Option<Vec<DirE
     Some(build_entries(dir, &order, &meta_of, &buckets))
 }
 
+/// 一次完整流式列举的产物：本层条目 + 顺手算出的 top-N 大文件。
+///
+/// 方案 B 的关键：浏览某目录时对整棵子树只走**一趟**遍历，同时喂给「当前层
+/// 聚合」和「top-N 大文件收集器」。大文件结果随浏览器一起缓存，之后打开
+/// 「空间扫描」直接命中，无需重扫（"扫过就能给别处复用"）。
+pub struct StreamOutcome {
+    pub entries: Vec<DirEntry>,
+    pub large_files: Vec<LargeFile>,
+}
+
 /// 流式列举：与 `list_dir_cancellable` 语义相同（占用口径、去重、最终排序），
-/// 但在遍历过程中**周期性**把「当前部分合计 + 进度」通过 `on_partial` 回调交给
-/// 调用方，让 UI 能"边扫边长出来"。回调按事件数节流，避免频繁重排/加锁。
+/// 但在遍历过程中**周期性**把「当前部分条目 + 当前 top-N 大文件 + 进度」通过
+/// `on_partial` 回调交给调用方，让 UI 能"边扫边长出来"——磁盘浏览器与「大文件」
+/// 空间扫描共用这一趟遍历（方案 B：一次遍历，多个消费者），两者都能流式呈现。
+/// 回调按事件数节流，避免频繁重排/加锁。
 ///
 /// 取消时返回 `None`（不产出不完整的最终结果，但期间的 partial 已回调过）。
 pub fn list_dir_streaming(
     dir: &Path,
     cancel: Arc<AtomicBool>,
-    mut on_partial: impl FnMut(Vec<DirEntry>, ScanProgress),
-) -> Option<Vec<DirEntry>> {
+    mut on_partial: impl FnMut(Vec<DirEntry>, Vec<LargeFile>, ScanProgress),
+) -> Option<StreamOutcome> {
     let (order, meta_of) = read_level(dir, Some(&cancel))?;
 
     let mut buckets: HashMap<OsString, (u64, u64)> = HashMap::new();
     let mut seen: HashSet<(u64, u64)> = HashSet::new();
+    // top-N 大文件收集器：与空间扫描请求同参，结果可直接复用。
+    let mut top = TopNCollector::new(DEFAULT_TOP_N, DEFAULT_MIN_SIZE);
     let mut progress = ScanProgress::default();
     // 节流：每处理 N 个文件产出一次部分结果（consume 单线程，无需加锁）。
     const EMIT_EVERY: u64 = 20_000;
@@ -350,6 +365,10 @@ pub fn list_dir_streaming(
         {
             if ino != 0 && nlink > 1 && !seen.insert((dev, ino)) {
                 return;
+            }
+            // top-N 大文件：仅在可能入选时才克隆整条路径，避免热路径无谓分配。
+            if top.accepts(size) {
+                top.offer(path.clone(), size);
             }
             let rel = match path.strip_prefix(dir) {
                 Ok(r) => r,
@@ -369,7 +388,11 @@ pub fn list_dir_streaming(
             since_emit += 1;
             if since_emit >= EMIT_EVERY {
                 since_emit = 0;
-                on_partial(build_entries(dir, &order, &meta_of, &buckets), progress);
+                on_partial(
+                    build_entries(dir, &order, &meta_of, &buckets),
+                    top.snapshot(),
+                    progress,
+                );
             }
         }
     };
@@ -379,7 +402,10 @@ pub fn list_dir_streaming(
         return None;
     }
 
-    Some(build_entries(dir, &order, &meta_of, &buckets))
+    Some(StreamOutcome {
+        entries: build_entries(dir, &order, &meta_of, &buckets),
+        large_files: top.into_sorted(),
+    })
 }
 
 /// 「浅扫」：只 `read_dir` **一层**，立即返回本层条目。

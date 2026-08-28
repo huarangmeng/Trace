@@ -629,7 +629,7 @@ struct DiskExplorerView: View {
             Button {
                 showScan = true
             } label: {
-                Image(systemName: "sparkle.magnifyingglass")
+                Image(systemName: "doc.text.magnifyingglass")
             }
             .buttonStyle(.borderless)
             .help("扫描当前目录的大文件 / 重复文件")

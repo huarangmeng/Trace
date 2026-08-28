@@ -395,13 +395,14 @@ fn streaming_final_matches_list_dir_and_reports_progress() {
     let cancel = Arc::new(AtomicBool::new(false));
     let mut last_bytes = 0u64;
     let mut monotonic = true;
-    let streamed = list_dir_streaming(&root, cancel, |_partial, progress| {
+    let streamed = list_dir_streaming(&root, cancel, |_partial, _large, progress| {
         if progress.total_bytes < last_bytes {
             monotonic = false;
         }
         last_bytes = progress.total_bytes;
     })
-    .expect("未取消应返回完整结果");
+    .expect("未取消应返回完整结果")
+    .entries;
 
     assert_eq!(streamed, expected, "流式最终结果应与 list_dir 一致");
     assert!(monotonic, "进度字节应单调不减");
@@ -418,7 +419,7 @@ fn streaming_cancel_returns_none() {
     let root = temp_root("streaming-cancel");
     write_file(&root.join("x.bin"), 1000);
     let cancel = Arc::new(AtomicBool::new(true)); // 一开始就取消
-    let out = list_dir_streaming(&root, cancel, |_p, _pr| {});
+    let out = list_dir_streaming(&root, cancel, |_p, _l, _pr| {});
     assert!(out.is_none(), "取消应返回 None，不产出不完整结果");
     fs::remove_dir_all(&root).ok();
 }
