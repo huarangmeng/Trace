@@ -30,7 +30,7 @@ struct GrowthSection: View {
                 .help("立即采集一次当前快照")
             }
 
-            // 时间窗切换。
+            // 时间窗切换（主视角）。
             Picker("时间窗", selection: $model.growthWindow) {
                 ForEach(GrowthWindow.allCases) { w in
                     Text(w.rawValue).tag(w)
@@ -57,46 +57,51 @@ struct GrowthSection: View {
                 }
             }
 
-            // 排序维度 + 短窗精确重扫。
-            HStack(spacing: 8) {
-                Picker("排序", selection: $model.growthSort) {
-                    ForEach(GrowthSort.allCases) { s in
-                        Text(s.rawValue).tag(s)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .frame(maxWidth: 160)
+            content
+        }
+    }
 
-                Spacer()
-
-                // 短窗才提供实时重扫（长窗重扫代价大且意义有限）。
-                if model.growthWindow.isShort {
+    // 列表上方的轻量工具条：排序方式 + 短窗精确重扫。仅在有数据时出现，
+    // 避免空状态下堆一排看不懂用途的控件。
+    private var listToolbar: some View {
+        HStack(spacing: 10) {
+            Menu {
+                ForEach(GrowthSort.allCases) { s in
                     Button {
-                        model.rescanRecent()
+                        model.growthSort = s
                     } label: {
-                        if model.rescanning {
-                            ProgressView().controlSize(.small)
+                        if model.growthSort == s {
+                            Label(s.rawValue, systemImage: "checkmark")
                         } else {
-                            Label("精确重扫", systemImage: "arrow.triangle.2.circlepath")
-                                .labelStyle(.titleAndIcon)
+                            Text(s.rawValue)
                         }
                     }
-                    .buttonStyle(.borderless)
-                    .controlSize(.small)
-                    .disabled(model.rescanning || model.collecting)
-                    .help("对关注目录实时重扫，消除整点相减的相位误差（更准，稍慢）")
                 }
+            } label: {
+                Label("按\(model.growthSort.rawValue)", systemImage: "arrow.up.arrow.down")
+                    .font(.caption)
             }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
 
-            // 最近一次采集状态（手动/自动都会更新）。
-            if let tick = model.lastTick, !model.collecting {
-                Label(tick.statusMessage, systemImage: tick.didRecord ? "checkmark.circle" : "info.circle")
-                    .font(.caption2)
-                    .foregroundStyle(tick.didRecord ? Color.secondary : Color.orange)
+            Spacer()
+
+            // 短窗才提供实时重扫（长窗重扫代价大且意义有限）。
+            if model.growthWindow.isShort {
+                Button {
+                    model.rescanRecent()
+                } label: {
+                    if model.rescanning {
+                        ProgressView().controlSize(.mini)
+                    } else {
+                        Label("精确重扫", systemImage: "arrow.triangle.2.circlepath")
+                            .font(.caption)
+                    }
+                }
+                .buttonStyle(.borderless)
+                .disabled(model.rescanning || model.collecting)
+                .help("对关注目录实时重扫，消除整点相减的相位误差（更准，稍慢）")
             }
-
-            content
         }
     }
 
@@ -110,18 +115,33 @@ struct GrowthSection: View {
         } else if model.growth.isEmpty {
             // 无数据：多因缺历史基线（快照刚建立），提示怎么获得归因。
             VStack(spacing: 6) {
+                Image(systemName: "clock.arrow.circlepath")
+                    .font(.title3).foregroundStyle(.tertiary)
                 Text("暂无增长数据")
                     .font(.caption).foregroundStyle(.secondary)
-                Text("需要一段历史快照后才能归因。点下方按钮采集当前快照，稍后再看。")
+                Text("需要一段历史快照后才能归因。先采集当前快照，稍后再回来看谁在涨。")
                     .font(.caption2).foregroundStyle(.tertiary)
                     .multilineTextAlignment(.center)
-                Button("采集当前快照") { model.collectNow() }
-                    .controlSize(.small)
-                    .disabled(model.collecting)
+                Button {
+                    model.collectNow()
+                } label: {
+                    Label("采集当前快照", systemImage: "camera.aperture")
+                }
+                .controlSize(.small)
+                .disabled(model.collecting)
+                .padding(.top, 2)
+
+                // 最近一次采集反馈（首次采集只有一个点位，还算不出增长，给个确认）。
+                if let tick = model.lastTick, !model.collecting {
+                    Text(tick.statusMessage)
+                        .font(.caption2)
+                        .foregroundStyle(tick.didRecord ? Color.secondary : Color.orange)
+                }
             }
             .frame(maxWidth: .infinity)
-            .padding(.vertical, 8)
+            .padding(.vertical, 14)
         } else {
+            listToolbar
             ForEach(rankedTop) { item in
                 Button {
                     onOpenPath(item.path)
