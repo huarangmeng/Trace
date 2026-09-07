@@ -95,3 +95,5 @@ open Trace.xcodeproj  # 或 xcodebuild -scheme Trace build
 
 构建时会自动 `cargo build --release`（预构建脚本），链接优化版
 `libtrace_core.a` 并编入生成的 Swift 胶水。
+
+扫描性能与目录复用：见 [disk/README.md](src/disk/README.md)，包含批量元数据读取、时间驱动进度、FSEvents 缓存失效与性能验收命令。

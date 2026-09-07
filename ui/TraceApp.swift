@@ -24,12 +24,15 @@ struct TraceApp: App {
 // 调度器随 App 存活，退出时自动清理。
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private let scheduler = SnapshotScheduler()
+    private let diskCacheWatcher = DiskCacheWatcher()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        diskCacheWatcher.start()
         scheduler.start()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
         scheduler.stop()
+        diskCacheWatcher.stop()
     }
 }

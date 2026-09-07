@@ -25,9 +25,11 @@ fn main() {
         .unwrap_or(4);
     // 第三个可选参数：线程数（用于对比单线程/并行提速）。
     let threads = args.next().and_then(|s| s.parse::<usize>().ok());
+    let bulk = args.next().as_deref() != Some("stat");
 
     let mut cfg = ScanConfig::new(&root);
     cfg.max_depth = max_depth;
+    cfg.bulk_metadata = bulk;
     if let Some(t) = threads {
         cfg.threads = t;
     }

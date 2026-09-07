@@ -410,6 +410,7 @@ fn streaming_final_matches_list_dir_and_reports_progress() {
     // 全部文件的磁盘占用之和（去重后）。
     let total: u64 = expected.iter().map(|e| e.size_bytes).sum();
     assert!(total > 0);
+    assert_eq!(last_bytes, total, "不足 2 万文件也必须发布最终进度");
 
     fs::remove_dir_all(&root).ok();
 }

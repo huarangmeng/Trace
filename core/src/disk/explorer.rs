@@ -16,7 +16,7 @@ use std::os::unix::fs::MetadataExt; // 文件占用口径 blocks*512
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use super::large_files::{LargeFile, TopNCollector, DEFAULT_MIN_SIZE, DEFAULT_TOP_N};
 use super::model::ScanConfig;
@@ -286,7 +286,7 @@ fn list_dir_impl(dir: &Path, cancel: Option<Arc<AtomicBool>>) -> Option<Vec<DirE
             nlink,
         } = event
         {
-            // 同一 inode 只计一次（hardlink / APFS clone）；只记忆 nlink>1 者（低内存）。
+            // 同一 inode 只计一次（hardlink）；只记忆 nlink>1 者（低内存）。
             if ino != 0 && nlink > 1 && !seen.insert((dev, ino)) {
                 return;
             }
@@ -328,19 +328,50 @@ fn list_dir_impl(dir: &Path, cancel: Option<Arc<AtomicBool>>) -> Option<Vec<DirE
 pub struct StreamOutcome {
     pub entries: Vec<DirEntry>,
     pub large_files: Vec<LargeFile>,
+    pub large_files_complete: bool,
 }
 
 /// 流式列举：与 `list_dir_cancellable` 语义相同（占用口径、去重、最终排序），
 /// 但在遍历过程中**周期性**把「当前部分条目 + 当前 top-N 大文件 + 进度」通过
 /// `on_partial` 回调交给调用方，让 UI 能"边扫边长出来"——磁盘浏览器与「大文件」
 /// 空间扫描共用这一趟遍历（方案 B：一次遍历，多个消费者），两者都能流式呈现。
-/// 回调按事件数节流，避免频繁重排/加锁。
+/// 回调按 250ms 墙钟节流，结束时补发最终进度。
 ///
 /// 取消时返回 `None`（不产出不完整的最终结果，但期间的 partial 已回调过）。
 pub fn list_dir_streaming(
     dir: &Path,
     cancel: Arc<AtomicBool>,
     mut on_partial: impl FnMut(Vec<DirEntry>, Vec<LargeFile>, ScanProgress),
+) -> Option<StreamOutcome> {
+    list_dir_streaming_impl(dir, cancel, &mut on_partial, None, HashMap::new())
+}
+
+pub(crate) fn list_dir_streaming_indexed(
+    dir: &Path,
+    cancel: Arc<AtomicBool>,
+    mut on_partial: impl FnMut(Vec<DirEntry>, Vec<LargeFile>, ScanProgress),
+    reuse_cache: bool,
+) -> Option<StreamOutcome> {
+    let stage = super::directory_cache::Stage::begin(dir);
+    list_dir_streaming_impl(
+        dir,
+        cancel,
+        &mut on_partial,
+        stage,
+        if reuse_cache {
+            super::directory_cache::clean_children(dir)
+        } else {
+            HashMap::new()
+        },
+    )
+}
+
+fn list_dir_streaming_impl(
+    dir: &Path,
+    cancel: Arc<AtomicBool>,
+    on_partial: &mut impl FnMut(Vec<DirEntry>, Vec<LargeFile>, ScanProgress),
+    mut stage: Option<super::directory_cache::Stage>,
+    cached: HashMap<PathBuf, (u64, u64, i64)>,
 ) -> Option<StreamOutcome> {
     let (order, meta_of) = read_level(dir, Some(&cancel))?;
 
@@ -349,12 +380,27 @@ pub fn list_dir_streaming(
     // top-N 大文件收集器：与空间扫描请求同参，结果可直接复用。
     let mut top = TopNCollector::new(DEFAULT_TOP_N, DEFAULT_MIN_SIZE);
     let mut progress = ScanProgress::default();
-    // 节流：每处理 N 个文件产出一次部分结果（consume 单线程，无需加锁）。
-    const EMIT_EVERY: u64 = 20_000;
-    let mut since_emit: u64 = 0;
+    // 按墙钟节流；walker 的 Tick 保证空目录/慢 I/O 期间也有更新机会。
+    let mut last_emit = Instant::now();
+    let large_files_complete = cached.is_empty();
 
     let cfg = ScanConfig::new(dir.to_path_buf());
     let mut consume = |event| {
+        if let Some(stage) = stage.as_mut() {
+            stage.observe(&event);
+        }
+        if let WalkEvent::CachedDir {
+            path, size, files, ..
+        } = &event
+        {
+            if let Some(name) = path.file_name() {
+                let e = buckets.entry(name.to_os_string()).or_insert((0, 0));
+                e.0 += size;
+                e.1 += files;
+                progress.total_bytes += size;
+                progress.files_done += files;
+            }
+        }
         if let WalkEvent::File {
             path,
             size,
@@ -385,26 +431,36 @@ pub fn list_dir_streaming(
 
             progress.total_bytes += size;
             progress.files_done += 1;
-            since_emit += 1;
-            if since_emit >= EMIT_EVERY {
-                since_emit = 0;
-                on_partial(
-                    build_entries(dir, &order, &meta_of, &buckets),
-                    top.snapshot(),
-                    progress,
-                );
-            }
+        }
+        if last_emit.elapsed() >= Duration::from_millis(250) {
+            last_emit = Instant::now();
+            on_partial(
+                build_entries(dir, &order, &meta_of, &buckets),
+                top.snapshot(),
+                progress,
+            );
         }
     };
-    let cancelled = walk_parallel_cancellable(&cfg, cancel, &mut consume);
+    let cancelled = super::walk::walk_parallel_cancellable_reusing(
+        &cfg,
+        Arc::clone(&cancel),
+        cached,
+        &mut consume,
+    );
     drop(consume);
     if cancelled {
         return None;
     }
 
+    let entries = build_entries(dir, &order, &meta_of, &buckets);
+    on_partial(entries.clone(), top.snapshot(), progress);
+    if let Some(stage) = stage {
+        stage.finish(&cancel);
+    }
     Some(StreamOutcome {
-        entries: build_entries(dir, &order, &meta_of, &buckets),
+        entries,
         large_files: top.into_sorted(),
+        large_files_complete,
     })
 }
 
@@ -419,16 +475,15 @@ pub fn list_dir_streaming(
 ///
 /// 排序未定（目录合计尚未知）；由调用方拿到合计后再排序。
 pub fn list_dir_shallow(dir: &Path) -> Vec<DirEntry> {
+    list_dir_shallow_checked(dir).unwrap_or_default()
+}
+
+pub(super) fn list_dir_shallow_checked(dir: &Path) -> std::io::Result<Vec<DirEntry>> {
     let mut out: Vec<DirEntry> = Vec::new();
-    let rd = match fs::read_dir(dir) {
-        Ok(rd) => rd,
-        Err(_) => return out,
-    };
-    for dent in rd.flatten() {
-        let meta = match fs::symlink_metadata(dent.path()) {
-            Ok(m) => m,
-            Err(_) => continue,
-        };
+    let rd = fs::read_dir(dir)?;
+    for dent in rd {
+        let dent = dent?;
+        let meta = fs::symlink_metadata(dent.path())?;
         let ft = meta.file_type();
         if ft.is_symlink() {
             continue; // 符号链接不计（与 list_dir 一致）
@@ -460,7 +515,7 @@ pub fn list_dir_shallow(dir: &Path) -> Vec<DirEntry> {
             category,
         });
     }
-    out
+    Ok(out)
 }
 
 /// 只列出 `dir` 的**直接子目录名**（不扫子树、不算体积、不递归）。

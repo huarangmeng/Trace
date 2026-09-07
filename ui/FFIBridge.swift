@@ -253,8 +253,8 @@ struct ScanProgressInfo {
 final class DiskScanJob {
     private let handle: DirScanHandle
 
-    init(path: String) {
-        handle = disk_list_start(path)
+    init(path: String, reuseCache: Bool = false) {
+        handle = disk_list_start(path, reuseCache)
     }
 
     var isDone: Bool { handle.scan_done() }
@@ -293,24 +293,25 @@ final class DiskScanJob {
 
     /// 读取当前 handle 里的列表快照。`computed` 表示这些数值是否已是最终值。
     private func readSnapshot(computed: Bool) -> [DirEntryInfo] {
-        let n = handle.scan_entry_count()
+        let listing = handle.scan_listing()
+        let n = listing.entry_count()
         var maxBytes: UInt64 = 0
-        for i in 0..<n { maxBytes = max(maxBytes, handle.scan_entry_bytes(i)) }
+        for i in 0..<n { maxBytes = max(maxBytes, listing.entry_bytes(i)) }
 
         var out: [DirEntryInfo] = []
         out.reserveCapacity(Int(n))
         for i in 0..<n {
-            let bytes = handle.scan_entry_bytes(i)
-            let isDir = handle.scan_entry_is_dir(i)
+            let bytes = listing.entry_bytes(i)
+            let isDir = listing.entry_is_dir(i)
             out.append(DirEntryInfo(
-                id: handle.scan_entry_path(i).toString(),
-                name: handle.scan_entry_name(i).toString(),
-                path: handle.scan_entry_path(i).toString(),
+                id: listing.entry_path(i).toString(),
+                name: listing.entry_name(i).toString(),
+                path: listing.entry_path(i).toString(),
                 isDir: isDir,
                 bytes: bytes,
-                fileCount: handle.scan_entry_file_count(i),
-                modifiedSecs: handle.scan_entry_modified(i),
-                category: EntryCategory(rawValue: handle.scan_entry_category(i)) ?? .other,
+                fileCount: listing.entry_file_count(i),
+                modifiedSecs: listing.entry_modified(i),
+                category: EntryCategory(rawValue: listing.entry_category(i)) ?? .other,
                 // 部分结果里目录合计尚在增长，标记未定；文件本身精确。
                 sizeComputed: computed || !isDir,
                 ratio: maxBytes == 0 ? 0 : Double(bytes) / Double(maxBytes)
@@ -687,8 +688,8 @@ enum TraceCore {
     }
 
     /// 启动可取消的后台全量扫描。调用立即返回，结果保留全局 inode 去重语义。
-    static func startDirScan(_ path: String) -> DiskScanJob {
-        DiskScanJob(path: path)
+    static func startDirScan(_ path: String, reuseCache: Bool = false) -> DiskScanJob {
+        DiskScanJob(path: path, reuseCache: reuseCache)
     }
 
     /// 把一个 DirListing 读成 [DirEntryInfo]（ratio 以最大项为基准）。

@@ -9,7 +9,7 @@
 use crate::cleaner::{self, assess, delete_path, CleanPlan, DeleteAssessment};
 use crate::disk::{
     child_dir_names, find_duplicates, find_large_files, get_large_files, list_dir,
-    list_dir_shallow, list_dir_streaming, scan, volume_usage, DirEntry, DuplicateGroup, FlatTree,
+    list_dir_shallow, scan, volume_usage, DirEntry, DuplicateGroup, FlatTree,
     LargeFile, ScanConfig, ScanProgress, ScanStats, DEFAULT_MIN_SIZE, DEFAULT_TOP_N,
 };
 use crate::health_number;
@@ -106,11 +106,14 @@ mod ffi {
     extern "Rust" {
         type DirScanHandle;
 
-        fn disk_list_start(path: &str) -> DirScanHandle;
+        fn disk_list_start(path: &str, reuse_cache: bool) -> DirScanHandle;
+        fn disk_cache_watch_status(healthy: bool);
+        fn disk_cache_changed(path: &str);
         fn scan_done(&self) -> bool;
         fn scan_has_result(&self) -> bool;
         fn scan_cancel(&self);
         fn scan_entry_count(&self) -> u32;
+        fn scan_listing(&self) -> DirListing;
         fn scan_entry_name(&self, i: u32) -> String;
         fn scan_entry_path(&self, i: u32) -> String;
         fn scan_entry_is_dir(&self, i: u32) -> bool;
@@ -536,6 +539,13 @@ pub struct DirScanHandle {
 }
 
 impl DirScanHandle {
+    fn scan_listing(&self) -> DirListing {
+        DirListing {
+            entries: self.state.entries.lock().map(|e| e.clone()).unwrap_or_default(),
+            found: true,
+            taken_at: 0,
+        }
+    }
     fn scan_done(&self) -> bool {
         self.state.done.load(Ordering::Acquire)
     }
@@ -637,7 +647,15 @@ impl Drop for DirScanHandle {
     }
 }
 
-fn disk_list_start(path: &str) -> DirScanHandle {
+fn disk_cache_watch_status(healthy: bool) {
+    crate::disk::directory_cache::watch_status(healthy);
+}
+
+fn disk_cache_changed(path: &str) {
+    crate::disk::directory_cache::changed(PathBuf::from(path).as_path());
+}
+
+fn disk_list_start(path: &str, reuse_cache: bool) -> DirScanHandle {
     use std::sync::atomic::AtomicU64;
     let cancel = Arc::new(AtomicBool::new(false));
     let state = Arc::new(DirScanState {
@@ -653,6 +671,22 @@ fn disk_list_start(path: &str) -> DirScanHandle {
     let path = PathBuf::from(path);
 
     std::thread::spawn(move || {
+        if reuse_cache {
+            if let Some(entries) = crate::disk::directory_cache::listing(&path) {
+                if !cancel.load(Ordering::Acquire) {
+                    worker_state.progress_bytes.store(
+                        entries.iter().map(|e| e.size_bytes).sum(), Ordering::Relaxed,
+                    );
+                    worker_state.progress_files.store(
+                        entries.iter().map(|e| e.file_count).sum(), Ordering::Relaxed,
+                    );
+                    *worker_state.entries.lock().unwrap() = entries;
+                    worker_state.complete.store(true, Ordering::Release);
+                }
+                worker_state.done.store(true, Ordering::Release);
+                return;
+            }
+        }
         // 流式扫描：过程中周期性把部分条目 + 部分大文件 + 进度写入共享状态，
         // UI 轮询即可增量刷新——磁盘浏览器与「大文件」空间扫描都能边扫边长出来。
         let publish = |partial: Vec<DirEntry>, large: Vec<LargeFile>, progress: ScanProgress| {
@@ -669,11 +703,13 @@ fn disk_list_start(path: &str) -> DirScanHandle {
                 *slot = large;
             }
         };
-        let result = list_dir_streaming(&path, cancel, publish);
-        if let Some(outcome) = result {
+        let result = crate::disk::list_dir_streaming_indexed(&path, cancel, publish, reuse_cache);
+        if let Some(outcome) = result.filter(|_| !worker_state.cancel.load(Ordering::Acquire)) {
             // 双向互通：同一趟遍历既产出本层条目（浏览器），又产出 top-N 大文件
             //（空间扫描）。完成时把两份结果都回填各自缓存，另一功能直接命中、零重扫。
-            crate::disk::put_large_files(&path, outcome.large_files.clone());
+            if outcome.large_files_complete {
+                crate::disk::put_large_files(&path, outcome.large_files.clone());
+            }
             if let Ok(mut slot) = worker_state.large.lock() {
                 *slot = outcome.large_files;
             }
@@ -837,6 +873,7 @@ fn disk_delete(path: &str, confirm: bool) -> u32 {
     if outcome == crate::cleaner::DeleteOutcome::Deleted {
         crate::snapshot::invalidate_browser_cache_related(&path);
         crate::disk::invalidate_related(&path);
+        crate::disk::directory_cache::changed(&path);
     }
     outcome.code()
 }

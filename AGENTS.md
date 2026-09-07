@@ -49,7 +49,7 @@ Rust Core  +  SwiftUI UI  +  SQLite
 Trace/
 ├── core/                 # Rust Core（业务核心，先看这里）
 │   ├── memory/           # 内存分析：Mach host_statistics64 + sysctl
-│   ├── disk/             # 磁盘分析：walk / scanner / index / duplicates / large_files
+│   ├── disk/             # 磁盘分析：walk / metadata / scanner / directory_cache / duplicates / large_files
 │   ├── process/          # 进程分析：libproc 进程树 + 分类
 │   ├── cleaner/          # 清理引擎：preview + execute（路径由 rules 解析）
 │   ├── rules/            # 风险规则：来源注册表 + safe/review/dangerous（★ 最关键）
@@ -63,6 +63,7 @@ Trace/
 │   ├── GrowthView.swift  #   增长归因"谁占的"（时间窗 1h/24h/7d）
 │   ├── CleanupView.swift #   清理卡片（风险色标 + 解释 + 确认）
 │   ├── SnapshotScheduler.swift #   采集调度触发器（心跳/启动/唤醒/突发，只敲不决策）
+│   ├── DiskCacheWatcher.swift # 目录缓存 FSEvents 事件转发（有效性与复用决策在 Rust）
 │   ├── BurstWatcher.swift #   FSEvents 突发监听（去抖后敲 tick(burst)，是否采集由 Rust 决策）
 │   └── project.yml       #   XcodeGen 工程定义（不入库 .xcodeproj）
 └── AGENTS.md             # 本文件
@@ -103,7 +104,7 @@ Trace/
 
 ## 5. 关键工程约束（提 PR / 写代码前必读）
 
-1. **低内存是硬指标**：扫描必须是 **streaming scan**，用 **bounded channel** 控制背压，禁止把整棵目录树一次性读进内存。
+1. **低内存是硬指标**：扫描必须是 **streaming scan**，用 **bounded channel** 控制背压，目录任务队列也必须有界，禁止把整棵目录树一次性读进内存。目录索引使用有界缓冲分批写 SQLite；详见 [扫描模块说明](core/src/disk/README.md)。
 2. **系统数据走原生 API，不靠解析文本**：优先 Mach / `libproc` / `sysctl`，**不要** `ps`/`top`/`vm_stat` 再正则解析。
 3. **APFS 语义要处理**：**inode 去重**、hardlink / clone 不能重复计数，否则体积统计失真。
 4. **rules 是安全底线**：清理器不得绕过 `rules` 直接删除；`dangerous` 级别必须显式二次确认。

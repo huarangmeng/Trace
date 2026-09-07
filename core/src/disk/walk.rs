@@ -9,13 +9,15 @@
 //!
 //! 并行：N worker 共享目录队列，`pending` 原子计数 + `Condvar` 检测终止。
 
+use super::metadata::Reader;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
+use std::sync::mpsc::{sync_channel, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use super::model::ScanConfig;
 
@@ -33,9 +35,17 @@ pub(crate) enum WalkEvent {
         nlink: u64,
     },
     /// 进入了一个目录（用于计数）。
-    Dir,
+    Dir { path: PathBuf },
+    /// Timer tick, including during slow/empty/error-only directories.
+    Tick,
+    CachedDir {
+        path: PathBuf,
+        size: u64,
+        files: u64,
+        taken: i64,
+    },
     /// 遍历某路径出错（权限等），跳过但计数。
-    Error,
+    Error { path: PathBuf },
 }
 
 /// 共享目录任务队列 + 未完成计数，用于并行遍历的任务分发与终止检测。
@@ -64,14 +74,18 @@ impl Queue {
         })
     }
 
-    fn push(&self, dir: PathBuf) {
+    fn push(&self, dir: PathBuf) -> Result<(), PathBuf> {
         let mut g = self.inner.lock().unwrap();
         if g.done {
-            return;
+            return Ok(());
+        }
+        if g.stack.len() >= 256 {
+            return Err(dir);
         }
         self.pending.fetch_add(1, Ordering::SeqCst);
         g.stack.push(dir);
         self.cv.notify_one();
+        Ok(())
     }
 
     fn pop(&self) -> Option<PathBuf> {
@@ -114,7 +128,7 @@ impl Queue {
 /// 聚合器、top-N 堆等）无需加锁。遍历本身在 N 个后台 worker 上并行。
 pub(crate) fn walk_parallel<F: FnMut(WalkEvent)>(config: &ScanConfig, mut consume: F) {
     let cancel = Arc::new(AtomicBool::new(false));
-    walk_parallel_inner(config, cancel, &mut consume);
+    walk_parallel_inner(config, cancel, Arc::new(Default::default()), &mut consume);
 }
 
 /// 可取消的并行遍历。外部把 `cancel` 置为 true 后，worker 会停止读取新条目、
@@ -126,36 +140,65 @@ pub(crate) fn walk_parallel_cancellable<F: FnMut(WalkEvent)>(
     cancel: Arc<AtomicBool>,
     mut consume: F,
 ) -> bool {
-    walk_parallel_inner(config, Arc::clone(&cancel), &mut consume);
+    walk_parallel_inner(
+        config,
+        Arc::clone(&cancel),
+        Arc::new(Default::default()),
+        &mut consume,
+    );
+    cancel.load(Ordering::Acquire)
+}
+
+pub(crate) fn walk_parallel_cancellable_reusing<F: FnMut(WalkEvent)>(
+    config: &ScanConfig,
+    cancel: Arc<AtomicBool>,
+    cached: std::collections::HashMap<PathBuf, (u64, u64, i64)>,
+    mut consume: F,
+) -> bool {
+    walk_parallel_inner(config, Arc::clone(&cancel), Arc::new(cached), &mut consume);
     cancel.load(Ordering::Acquire)
 }
 
 fn walk_parallel_inner<F: FnMut(WalkEvent)>(
     config: &ScanConfig,
     cancel: Arc<AtomicBool>,
+    cached: Arc<std::collections::HashMap<PathBuf, (u64, u64, i64)>>,
     consume: &mut F,
 ) {
-    let (tx, rx): (SyncSender<WalkEvent>, Receiver<WalkEvent>) =
-        sync_channel(config.channel_capacity);
+    const BATCH: usize = 64;
+    let (tx, rx) = sync_channel::<Vec<WalkEvent>>((config.channel_capacity / BATCH).max(1));
 
     let root_dev = fs::symlink_metadata(&config.root).ok().map(|m| m.dev());
     let queue = Queue::new(config.root.clone());
     let threads = config.threads.max(1);
     let cross_mounts = config.cross_mounts;
+    let use_bulk = config.bulk_metadata;
 
     let mut workers = Vec::with_capacity(threads);
     for _ in 0..threads {
+        let cached = Arc::clone(&cached);
         let queue = Arc::clone(&queue);
         let tx = tx.clone();
         let cancel = Arc::clone(&cancel);
         workers.push(thread::spawn(move || {
+            let mut sender = BatchSender::new(tx);
             while let Some(dir) = queue.pop() {
                 if cancel.load(Ordering::Acquire) {
                     queue.cancel();
                     queue.finish_one();
                     break;
                 }
-                process_dir(&queue, &dir, root_dev, cross_mounts, &tx, &cancel);
+                process_dir(
+                    &queue,
+                    &dir,
+                    root_dev,
+                    cross_mounts,
+                    &mut sender,
+                    &cancel,
+                    use_bulk,
+                    &cached,
+                );
+                sender.flush();
                 queue.finish_one();
                 if cancel.load(Ordering::Acquire) {
                     queue.cancel();
@@ -167,8 +210,20 @@ fn walk_parallel_inner<F: FnMut(WalkEvent)>(
     // 主线程不再持有 tx，否则通道永不关闭。
     drop(tx);
 
-    for event in rx.iter() {
-        consume(event);
+    loop {
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(batch) => {
+                for event in batch {
+                    if cancel.load(Ordering::Acquire) {
+                        queue.cancel();
+                        break;
+                    }
+                    consume(event);
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => consume(WalkEvent::Tick),
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
     }
 
     for w in workers {
@@ -176,69 +231,103 @@ fn walk_parallel_inner<F: FnMut(WalkEvent)>(
     }
 }
 
-/// 处理一个目录：读取其直接条目，文件即时发送，子目录压回共享队列。
+/// Fixed-size event batches; both the channel and each producer are bounded.
+struct BatchSender {
+    tx: SyncSender<Vec<WalkEvent>>,
+    batch: Vec<WalkEvent>,
+    last: Instant,
+}
+impl BatchSender {
+    fn new(tx: SyncSender<Vec<WalkEvent>>) -> Self {
+        Self {
+            tx,
+            batch: Vec::with_capacity(64),
+            last: Instant::now(),
+        }
+    }
+    fn send(&mut self, event: WalkEvent) {
+        self.batch.push(event);
+        if self.batch.len() >= 64 || self.last.elapsed() >= Duration::from_millis(50) {
+            self.flush();
+        }
+    }
+    fn flush(&mut self) {
+        if !self.batch.is_empty() {
+            let batch = std::mem::replace(&mut self.batch, Vec::with_capacity(64));
+            let _ = self.tx.send(batch);
+        }
+        self.last = Instant::now();
+    }
+}
+
+/// A full queue never blocks producers: overflow is walked depth-first locally.
+/// Suspended overflow frames use standard read_dir (no 64 KiB buffer per depth).
 fn process_dir(
     queue: &Arc<Queue>,
     dir: &PathBuf,
     root_dev: Option<u64>,
     cross_mounts: bool,
-    tx: &SyncSender<WalkEvent>,
+    tx: &mut BatchSender,
     cancel: &AtomicBool,
+    use_bulk: bool,
+    cached: &std::collections::HashMap<PathBuf, (u64, u64, i64)>,
 ) {
-    if cancel.load(Ordering::Acquire) {
-        return;
-    }
-    let rd = match fs::read_dir(dir) {
-        Ok(rd) => rd,
+    let reader = match Reader::open(dir, use_bulk) {
+        Ok(r) => r,
         Err(_) => {
-            let _ = tx.send(WalkEvent::Error);
+            tx.send(WalkEvent::Error { path: dir.clone() });
             return;
         }
     };
-    let _ = tx.send(WalkEvent::Dir);
-
-    for dent in rd {
+    tx.send(WalkEvent::Dir { path: dir.clone() });
+    let mut frames = vec![(dir.clone(), reader)];
+    while let Some((current, reader)) = frames.last_mut() {
         if cancel.load(Ordering::Acquire) {
             return;
         }
-        let dent = match dent {
-            Ok(d) => d,
-            Err(_) => {
-                let _ = tx.send(WalkEvent::Error);
+        let entry = match reader.next() {
+            None => {
+                frames.pop();
                 continue;
             }
-        };
-        let path = dent.path();
-        // 用 symlink_metadata：不跟随符号链接，避免重复计数与环。
-        let meta = match fs::symlink_metadata(&path) {
-            Ok(m) => m,
-            Err(_) => {
-                let _ = tx.send(WalkEvent::Error);
+            Some(Err(_)) => {
+                tx.send(WalkEvent::Error {
+                    path: current.clone(),
+                });
                 continue;
             }
+            Some(Ok(e)) => e,
         };
-        let ft = meta.file_type();
-
-        if ft.is_dir() {
-            // 挂载点边界：不跨卷时，跳过 dev 与 root 不同的子目录。
-            if !cross_mounts {
-                if let Some(rdev) = root_dev {
-                    if meta.dev() != rdev {
-                        continue;
+        if entry.is_dir {
+            if !cross_mounts && root_dev.is_some_and(|dev| dev != entry.dev) {
+                continue;
+            }
+            if let Some(&(size, files, taken)) = cached.get(&entry.path) {
+                tx.send(WalkEvent::CachedDir {
+                    path: entry.path,
+                    size,
+                    files,
+                    taken,
+                });
+                continue;
+            }
+            if let Err(path) = queue.push(entry.path) {
+                match Reader::open(&path, false) {
+                    Ok(r) => {
+                        tx.send(WalkEvent::Dir { path: path.clone() });
+                        frames.push((path, r));
                     }
+                    Err(_) => tx.send(WalkEvent::Error { path }),
                 }
             }
-            queue.push(path);
-        } else if ft.is_file() {
-            // 体积用实际磁盘占用 blocks*512（见 stat(2)），比逻辑 len 更贴近真实。
-            let _ = tx.send(WalkEvent::File {
-                path,
-                size: meta.blocks() * 512,
-                dev: meta.dev(),
-                ino: meta.ino(),
-                nlink: meta.nlink(),
+        } else if entry.is_file {
+            tx.send(WalkEvent::File {
+                path: entry.path,
+                size: entry.size,
+                dev: entry.dev,
+                ino: entry.ino,
+                nlink: entry.nlink,
             });
         }
-        // 符号链接本身不计体积（忽略）。
     }
 }

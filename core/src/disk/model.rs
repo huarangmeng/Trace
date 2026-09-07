@@ -18,8 +18,10 @@ pub struct ScanConfig {
     /// 是否跨越文件系统边界（挂载点）。默认 false，避免误扫外部卷/网络盘。
     pub cross_mounts: bool,
     /// 并行遍历的 worker 线程数。遍历是 I/O 密集（大量 stat），适度并行
-    /// 能显著提速；默认取逻辑核数。
+    /// 能显著提速；默认最多 8 个 worker，避免目录队列与消费者争用。
     pub threads: usize,
+    /// macOS 批量元数据读取；可关闭以作等价性/性能对照。
+    pub bulk_metadata: bool,
 }
 
 impl Default for ScanConfig {
@@ -28,9 +30,10 @@ impl Default for ScanConfig {
             root: PathBuf::from("/"),
             max_depth: 4,
             channel_capacity: 1024,
+            bulk_metadata: true,
             cross_mounts: false,
             threads: std::thread::available_parallelism()
-                .map(|n| n.get())
+                .map(|n| n.get().min(8))
                 .unwrap_or(4),
         }
     }
@@ -223,7 +226,8 @@ mod build {
                 }
             }
             // 子目录按体积降序，契合"占用排序"默认。
-            node.children.sort_by(|a, b| b.size_bytes.cmp(&a.size_bytes));
+            node.children
+                .sort_by(|a, b| b.size_bytes.cmp(&a.size_bytes));
             node
         }
     }

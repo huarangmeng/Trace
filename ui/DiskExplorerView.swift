@@ -300,7 +300,7 @@ final class DiskExplorerModel: ObservableObject {
     ///
     /// 使用单次全量扫描而非逐子目录扫描，保证跨兄弟目录的 `(dev,inode)` 全局
     /// 去重语义不变；句柄取消会真正停止 Rust walker，快速下钻不会叠加 I/O。
-    func enter(_ target: String) {
+    func enter(_ target: String, forceRefresh: Bool = false) {
         activeScan?.cancel()
         generation += 1
         let gen = generation
@@ -323,7 +323,7 @@ final class DiskExplorerModel: ObservableObject {
         }
 
         // 立即启动 Rust 后台扫描；句柄创建只负责 spawn，不阻塞 UI。
-        let scan = TraceCore.startDirScan(target)
+        let scan = TraceCore.startDirScan(target, reuseCache: !forceRefresh)
         activeScan = scan
 
         Task {
@@ -635,7 +635,7 @@ struct DiskExplorerView: View {
             .help("扫描当前目录的大文件 / 重复文件")
 
             Button {
-                model.enter(model.path)
+                model.enter(model.path, forceRefresh: true)
             } label: {
                 Image(systemName: "arrow.clockwise")
             }
