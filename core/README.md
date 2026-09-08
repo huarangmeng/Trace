@@ -97,3 +97,5 @@ open Trace.xcodeproj  # 或 xcodebuild -scheme Trace build
 `libtrace_core.a` 并编入生成的 Swift 胶水。
 
 扫描性能与目录复用：见 [disk/README.md](src/disk/README.md)，包含批量元数据读取、时间驱动进度、FSEvents 缓存失效与性能验收命令。
+
+清理方式与批量执行：见 [cleaner/README.md](src/cleaner/README.md)，包含直接删除、原生废纸篓与安全确认约束。

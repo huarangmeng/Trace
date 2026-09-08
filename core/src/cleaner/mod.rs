@@ -12,11 +12,14 @@ use std::path::{Path, PathBuf};
 use crate::disk::{scan, ScanConfig};
 use crate::rules::{known_sources, source_by_id, RiskLevel};
 
+pub mod batch;
+mod disposition;
 mod explorer_delete;
+pub use disposition::DeleteMode;
 #[cfg(test)]
 mod tests;
 
-pub use explorer_delete::{assess, delete_path, DeleteAssessment, DeleteOutcome};
+pub use explorer_delete::{assess, delete_path, delete_path_mode, DeleteAssessment, DeleteOutcome};
 #[cfg(test)]
 pub(crate) use explorer_delete::{assess_in, delete_path_in};
 
@@ -174,14 +177,22 @@ pub fn preview_cached_in(home: &Path, max_age_secs: i64) -> CleanPlan {
 /// 执行清理：按来源 id 删除。**路径由 rules 解析，不接受任意路径**。
 /// `dangerous` 来源必须 `confirm == true`。使用当前用户家目录。
 pub fn execute(source_id: &str, confirm: bool) -> CleanOutcome {
+    execute_mode(source_id, DeleteMode::Permanent, confirm)
+}
+
+pub fn execute_mode(source_id: &str, mode: DeleteMode, confirm: bool) -> CleanOutcome {
     match home_dir() {
-        Some(home) => execute_in(&home, source_id, confirm),
+        Some(home) => execute_mode_in(&home, source_id, mode, confirm),
         None => CleanOutcome::IoError,
     }
 }
 
 /// 执行清理（指定家目录，便于测试）。
 pub fn execute_in(home: &Path, source_id: &str, confirm: bool) -> CleanOutcome {
+    execute_mode_in(home, source_id, DeleteMode::Permanent, confirm)
+}
+
+fn execute_mode_in(home: &Path, source_id: &str, mode: DeleteMode, confirm: bool) -> CleanOutcome {
     // 1) 来源必须已注册（不绕过 rules）。
     let rule = match source_by_id(source_id) {
         Some(r) => r,
@@ -200,22 +211,13 @@ pub fn execute_in(home: &Path, source_id: &str, confirm: bool) -> CleanOutcome {
     }
 
     // 4) 删除该来源目录的内容。删目录本身后系统会按需重建。
-    match remove_path(&path) {
-        Ok(()) => CleanOutcome::Deleted,
-        Err(()) => CleanOutcome::IoError,
+    match explorer_delete::delete_path_mode_in(home, &path, mode, confirm) {
+        DeleteOutcome::Deleted => CleanOutcome::Deleted,
+        DeleteOutcome::NotPresent => CleanOutcome::NotPresent,
+        DeleteOutcome::ConfirmRequired => CleanOutcome::ConfirmRequired,
+        DeleteOutcome::Protected | DeleteOutcome::IoError => CleanOutcome::IoError,
     }
 }
-
-fn remove_path(path: &Path) -> Result<(), ()> {
-    let meta = std::fs::symlink_metadata(path).map_err(|_| ())?;
-    let res = if meta.is_dir() {
-        std::fs::remove_dir_all(path)
-    } else {
-        std::fs::remove_file(path)
-    };
-    res.map_err(|_| ())
-}
-
 /// 当前用户家目录（不引入额外依赖）。
 fn home_dir() -> Option<PathBuf> {
     std::env::var_os("HOME").map(PathBuf::from)

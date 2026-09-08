@@ -112,6 +112,7 @@ final class DiskExplorerModel: ObservableObject {
     @Published var selectedRoots: Set<String> = []
     @Published var lastMessage: String? = nil
     @Published var deleting = false
+    @Published var scanSummary = ""
 
     /// 后台全量扫描是否仍在运行（浅扫列表已可交互）。
     @Published private(set) var isSizing = false
@@ -122,7 +123,7 @@ final class DiskExplorerModel: ObservableObject {
     /// 进入某层的代次令牌：下钻/返回/刷新会自增，旧的后台补合计任务据此丢弃结果。
     private var generation = 0
     /// 当前唯一的后台全量扫描；进入新目录会先取消旧句柄，避免重叠抢盘。
-    private var activeScan: DiskScanJob?
+    private var activeScan: BrowserScanJob?
     private let cache = DiskListingCache.shared
 
     /// 起点默认用户主目录，可一路上溯到 /。
@@ -156,17 +157,6 @@ final class DiskExplorerModel: ObservableObject {
         if showingCached { return "更新中" }
         if scanProgress.bytes > 0 { return "统计中 · \(humanBytes(scanProgress.bytes))" }
         return "统计中"
-    }
-
-    /// 列表顺序/填充签名：仅在可见项顺序或"已算/未算"状态变化时改变，
-    /// 用作 SwiftUI 动画触发键，让流式重排以动画呈现（不参与渲染开销）。
-    var orderSignature: Int {
-        var hasher = Hasher()
-        for e in visibleEntries {
-            hasher.combine(e.path)
-            hasher.combine(e.sizeComputed)
-        }
-        return hasher.finalize()
     }
 
     // MARK: 选择判定（父子联动）
@@ -294,26 +284,23 @@ final class DiskExplorerModel: ObservableObject {
 
     // MARK: 导航
 
-    /// 进入某目录：**两阶段加载**。
-    /// 阶段 1：浅扫秒出本层（文件带精确大小，目录先显示"计算中"）；
-    /// 阶段 2：Rust 后台做一次可取消的全量扫描，完成后原子替换精确结果。
-    ///
-    /// 使用单次全量扫描而非逐子目录扫描，保证跨兄弟目录的 `(dev,inode)` 全局
-    /// 去重语义不变；句柄取消会真正停止 Rust walker，快速下钻不会叠加 I/O。
+    /// 页面订阅 Rust 共享扫描；下钻不取消父任务，强制刷新由 Rust 串行替换任务。
+    /// 历史值只作参考，当前累计值和逐目录完成状态来自同一份快照。
     func enter(_ target: String, forceRefresh: Bool = false) {
-        activeScan?.cancel()
+        // Navigation detaches this page; Rust decides whether the live scan can be shared.
         generation += 1
         let gen = generation
         path = target
         lastMessage = nil
         isSizing = true
         scanProgress = ScanProgressInfo()
+        scanSummary = ""
 
         // 缓存命中：保留上次完整结果，不闪空、不回退为 0 字节占位。
         // 未命中：才走毫秒级浅扫作为首次首屏。
         let cached = cache.value(for: target)
         if let cached {
-            entries = Self.sorted(cached, key: sortKey, ascending: ascending)
+            entries = Self.sorted(Self.historical(cached), key: sortKey, ascending: ascending)
             loading = false
             showingCached = true
         } else {
@@ -323,84 +310,48 @@ final class DiskExplorerModel: ObservableObject {
         }
 
         // 立即启动 Rust 后台扫描；句柄创建只负责 spawn，不阻塞 UI。
-        let scan = TraceCore.startDirScan(target, reuseCache: !forceRefresh)
+        let scan = BrowserScanJob(path: target, reuseCache: !forceRefresh)
         activeScan = scan
 
         Task {
-            var hasHistory = cached != nil
-
-            // 内存未命中时先读 SQLite 跨启动缓存；命中后仍保持完整旧数据，
-            // 不回退到浅扫的 0 字节目录占位。
-            if !hasHistory {
-                let persisted = await Self.fetchPersisted(target)
-                guard gen == self.generation else {
-                    scan.cancel()
-                    return
-                }
-                if let persisted {
-                    self.cache.store(persisted, for: target)
-                    self.entries = Self.sorted(
-                        persisted,
-                        key: self.sortKey,
-                        ascending: self.ascending
-                    )
-                    self.loading = false
+            var history = cached
+            if history == nil {
+                history = await Self.fetchPersisted(target)
+                guard gen == self.generation else { return }
+                if let history {
+                    self.entries = Self.sorted(Self.historical(history), key: self.sortKey, ascending: self.ascending)
                     self.showingCached = true
-                    hasHistory = true
+                    self.loading = false
                 }
             }
-
-            // 从未有过完整历史时才浅扫，保证第一次使用也能毫秒级出列表。
-            if !hasHistory {
-                let shallow = await Self.fetchShallow(target)
-                guard gen == self.generation else {
-                    scan.cancel()
-                    return
-                }
-                self.entries = Self.sorted(shallow, key: self.sortKey, ascending: self.ascending)
-                self.loading = false
-            }
-
-            // 阶段 2：轮询 Rust 句柄。扫描在后台线程运行。
-            // - 无历史（首次）：读取**部分结果 + 进度**，让列表"边扫边长出来"；
-            // - 有历史（缓存/SQLite 命中）：保持完整旧数据不回退，仅在末尾原子替换，
-            //   避免部分合计（偏小）造成"先大后小"的视觉倒退。
-            while !scan.isDone {
-                if gen != self.generation {
-                    scan.cancel()
-                    return
-                }
-                let progress = scan.progress
-                let partial = hasHistory ? [] : scan.partialResult()
-                if gen == self.generation {
-                    self.scanProgress = progress
-                    if !partial.isEmpty {
-                        withAnimation(.easeInOut(duration: 0.28)) {
-                            self.entries = Self.sorted(partial, key: self.sortKey, ascending: self.ascending)
-                            self.loading = false
-                        }
+            let previous = Dictionary(uniqueKeysWithValues: (history ?? []).map { ($0.path, $0.bytes) })
+            while gen == self.generation {
+                let snapshot = scan.snapshot()
+                if snapshot.found {
+                    self.scanProgress = snapshot.progress
+                    self.scanSummary = snapshot.message
+                    let rows = snapshot.entries.map { item in
+                        var row = item
+                        row.previousBytes = row.scanState == 2 ? nil : previous[row.path]
+                        return row
+                    }
+                    withTransaction(Transaction(animation: nil)) {
+                        self.entries = Self.sorted(rows, key: self.sortKey, ascending: self.ascending)
+                        self.loading = false
+                        self.showingCached = false
                     }
                 }
-                try? await Task.sleep(for: .milliseconds(120))
-            }
-            guard gen == self.generation else {
-                scan.cancel()
-                return
-            }
-            // 只有完整结果已经发布时才更新缓存/UI；取消任务永不污染历史缓存。
-            if scan.hasResult {
-                let full = scan.result()
-                self.cache.store(full, for: target)
-                self.scanProgress = scan.progress
-                withAnimation(.easeInOut(duration: 0.3)) {
-                    self.entries = Self.sorted(full, key: self.sortKey, ascending: self.ascending)
-                    self.loading = false
+                if snapshot.done {
+                    if snapshot.entries.isEmpty { self.lastMessage = snapshot.message }
+                    // Only fully verified listings become the in-memory historical result.
+                    if snapshot.found && snapshot.verified {
+                        self.cache.store(snapshot.entries, for: target)
+                    }
+                    self.isSizing = false
+                    if self.activeScan === scan { self.activeScan = nil }
+                    break
                 }
-            }
-            self.isSizing = false
-            self.showingCached = false
-            if self.activeScan === scan {
-                self.activeScan = nil
+                try? await Task.sleep(for: .milliseconds(500))
             }
         }
     }
@@ -417,10 +368,9 @@ final class DiskExplorerModel: ObservableObject {
 
     // MARK: 删除
 
-    /// 删除选中项：逐个「选中根」走 Rust 安全链路（层级删除整棵子树）。
-    func deleteSelected(confirm: Bool) {
-        let targets = Array(selectedRoots)
-        guard !targets.isEmpty else { return }
+    /// File operations run in Rust; keep failed items selected for an explicit retry.
+    func deletePaths(_ targets: [String], mode: DeleteMode, confirm: Bool) {
+        guard !targets.isEmpty, !deleting else { return }
         activeScan?.cancel()
         activeScan = nil
         generation += 1
@@ -429,40 +379,18 @@ final class DiskExplorerModel: ObservableObject {
         deleting = true
         let currentPath = path
         Task {
-            let summary = await Self.runDelete(targets, confirm: confirm)
+            let report = await Task.detached(priority: .userInitiated) {
+                TraceCore.deletePaths(targets, mode: mode, confirm: confirm)
+            }.value
             self.cache.invalidateAffected(by: targets + [currentPath])
-            self.selectedRoots = []
+            self.selectedRoots.subtract(report.removed)
             self.deleting = false
-            self.enter(currentPath)
-            self.lastMessage = summary
+            if self.path == currentPath {
+                self.entries.removeAll { report.removed.contains($0.path) }
+                self.enter(currentPath)
+            }
+            self.lastMessage = report.message
         }
-    }
-
-    /// 删除单个路径（文件信息面板的「删除此文件」）：走同一安全链路，完成后刷新当前层。
-    func deleteOne(path target: String, confirm: Bool) {
-        activeScan?.cancel()
-        activeScan = nil
-        generation += 1
-        isSizing = false
-        showingCached = false
-        deleting = true
-        let currentPath = path
-        Task {
-            let summary = await Self.runDelete([target], confirm: confirm)
-            self.cache.invalidateAffected(by: [target, currentPath])
-            self.selectedRoots.remove(target)
-            self.deleting = false
-            self.enter(currentPath)
-            self.lastMessage = summary
-        }
-    }
-
-    /// 选择里是否有需要二次确认（危险/受保护）的根——决定是否弹确认框。
-    func selectionNeedsConfirm() async -> Bool {
-        let targets = Array(selectedRoots)
-        return await Task.detached(priority: .userInitiated) {
-            targets.contains { TraceCore.assessDelete($0).requiresConfirm }
-        }.value
     }
 
     // MARK: 排序（纯本地重排，数据已在手，无需重扫）
@@ -471,13 +399,20 @@ final class DiskExplorerModel: ObservableObject {
         entries = Self.sorted(entries, key: sortKey, ascending: ascending)
     }
 
+    private static func historical(_ rows: [DirEntryInfo]) -> [DirEntryInfo] {
+        rows.map { item in
+            var row = item
+            row.isHistorical = true
+            return row
+        }
+    }
+
     private static func sorted(_ list: [DirEntryInfo], key: DiskSortKey, ascending: Bool) -> [DirEntryInfo] {
         let base: [DirEntryInfo]
         switch key {
         case .size:
             base = list.sorted {
-                if $0.sizeComputed != $1.sizeComputed { return !$0.sizeComputed }
-                return $0.bytes > $1.bytes
+                return $0.bytes == $1.bytes ? $0.path < $1.path : $0.bytes > $1.bytes
             }
         case .modified:
             base = list.sorted { $0.modifiedSecs > $1.modifiedSecs }
@@ -485,8 +420,7 @@ final class DiskExplorerModel: ObservableObject {
             base = list.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
         case .count:
             base = list.sorted {
-                if $0.sizeComputed != $1.sizeComputed { return !$0.sizeComputed }
-                return $0.fileCount > $1.fileCount
+                return $0.fileCount == $1.fileCount ? $0.path < $1.path : $0.fileCount > $1.fileCount
             }
         }
         let defaultAscending = (key == .name)
@@ -499,30 +433,9 @@ final class DiskExplorerModel: ObservableObject {
         await Task.detached(priority: .userInitiated) { TraceCore.cachedDir(path) }.value
     }
 
-    private static func fetchShallow(_ path: String) async -> [DirEntryInfo] {
-        await Task.detached(priority: .userInitiated) { TraceCore.listDirShallow(path) }.value
-    }
 
-    private static func runDelete(_ paths: [String], confirm: Bool) async -> String {
-        await Task.detached(priority: .userInitiated) {
-            var deleted = 0, protectedN = 0, blocked = 0, failed = 0
-            for p in paths {
-                switch TraceCore.deletePath(p, confirm: confirm) {
-                case .deleted: deleted += 1
-                case .protectedPath: protectedN += 1
-                case .confirmRequired: blocked += 1
-                case .notPresent: deleted += 1
-                case .ioError: failed += 1
-                }
-            }
-            var parts: [String] = []
-            if deleted > 0 { parts.append("已删除 \(deleted) 项") }
-            if protectedN > 0 { parts.append("受保护跳过 \(protectedN) 项") }
-            if blocked > 0 { parts.append("待确认 \(blocked) 项") }
-            if failed > 0 { parts.append("失败 \(failed) 项") }
-            return parts.isEmpty ? "无变化" : parts.joined(separator: "，")
-        }.value
-    }
+
+
 }
 
 /// 磁盘浏览器面板：顶部返回 + 路径面包屑 + 排序 + 筛选，下方多选占用列表，底部操作栏。
@@ -531,6 +444,8 @@ struct DiskExplorerView: View {
     let onClose: () -> Void
 
     @State private var showDeleteConfirm = false
+    @State private var pendingDelete: [String] = []
+    @State private var deletionRisk = ""
     @State private var showFilters = false
     /// 点开某文件查看基础信息（辅助删除决策）。nil 表示未打开。
     @State private var detailEntry: DirEntryInfo? = nil
@@ -558,7 +473,7 @@ struct DiskExplorerView: View {
             content
                 .animation(.easeInOut(duration: 0.2), value: model.loading)
                 .animation(.easeInOut(duration: 0.25), value: model.path)
-            if model.hasSelection {
+            if model.hasSelection || model.deleting || model.lastMessage != nil {
                 Divider()
                 selectionBar
                     .transition(.move(edge: .bottom).combined(with: .opacity))
@@ -569,15 +484,12 @@ struct DiskExplorerView: View {
         .animation(.easeInOut(duration: 0.2), value: model.hasSelection)
         .animation(.easeInOut(duration: 0.2), value: showFilters)
         .onAppear { model.start() }
-        .confirmationDialog(
-            "删除选中的 \(model.selectedRoots.count) 项（\(humanBytes(model.selectedVisibleBytes)) 起）？",
+        .deletionConfirmation(
+            "处理选中的 \(pendingDelete.count) 项（\(humanBytes(model.selectedVisibleBytes)) 起）？",
             isPresented: $showDeleteConfirm,
-            titleVisibility: .visible
-        ) {
-            Button("删除", role: .destructive) { model.deleteSelected(confirm: true) }
-            Button("取消", role: .cancel) {}
-        } message: {
-            Text("含危险或受保护项，且目录将按整棵子树删除。受保护的系统/账户目录会被自动跳过，其余按安全链路删除，操作不可撤销。")
+            message: deletionRisk + "\n\n" + DeleteMode.explanation
+        ) { mode in
+            model.deletePaths(pendingDelete, mode: mode, confirm: true)
         }
 
             // 文件信息面板：同窗口内覆盖层呈现（菜单栏 popover 里不能用 .sheet，
@@ -586,8 +498,8 @@ struct DiskExplorerView: View {
                 Color.black.opacity(0.25)
                     .ignoresSafeArea()
                     .onTapGesture { detailEntry = nil }
-                FileInfoView(entry: entry, onClose: { detailEntry = nil }) { confirm in
-                    model.deleteOne(path: entry.path, confirm: confirm)
+                FileInfoView(entry: entry, onClose: { detailEntry = nil }) { mode in
+                    model.deletePaths([entry.path], mode: mode, confirm: true)
                     detailEntry = nil
                 }
                 .transition(.opacity.combined(with: .scale(scale: 0.97)))
@@ -664,11 +576,13 @@ struct DiskExplorerView: View {
                 ProgressView()
                     .controlSize(.mini)
                 Text(model.progressLabel)
+                    .help(model.scanSummary)
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .contentTransition(.numericText())
             } else if !model.visibleEntries.isEmpty {
                 Text(humanBytes(model.levelTotal))
+                    .help(model.scanSummary)
                     .font(.caption).foregroundStyle(.secondary)
                     .contentTransition(.numericText())
             }
@@ -799,8 +713,6 @@ struct DiskExplorerView: View {
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 8)
-                // 流式增长/重排时行位移成动画，而非硬切。
-                .animation(.easeInOut(duration: 0.28), value: model.orderSignature)
             }
             .transition(.opacity)
         }
@@ -823,18 +735,20 @@ struct DiskExplorerView: View {
                 .buttonStyle(.borderless)
                 .controlSize(.small)
             Button("删除") {
+                let paths = Array(model.selectedRoots).sorted()
                 Task {
-                    if await model.selectionNeedsConfirm() {
-                        showDeleteConfirm = true
-                    } else {
-                        model.deleteSelected(confirm: false)
-                    }
+                    let risks = await Task.detached(priority: .userInitiated) {
+                        TraceCore.deletionExplanation(paths)
+                    }.value
+                    pendingDelete = paths
+                    deletionRisk = risks
+                    showDeleteConfirm = true
                 }
             }
             .buttonStyle(.borderedProminent)
             .controlSize(.small)
             .tint(.red)
-            .disabled(model.deleting)
+            .disabled(model.deleting || !model.hasSelection)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
@@ -964,13 +878,10 @@ struct DiskEntryRow: View {
                             GeometryReader { geo in
                                 ZStack(alignment: .leading) {
                                     Capsule().fill(.quaternary)
-                                    if entry.isDir && !entry.sizeComputed {
-                                        // 未算出：微光骨架，暗示"正在填充"，而非空/0。
-                                        ShimmerCapsule()
-                                    } else {
-                                        Capsule().fill(entry.isDir ? Color.accentColor : Color.secondary)
-                                            .frame(width: max(2, geo.size.width * entry.ratio))
-                                    }
+                                    Capsule().fill(entry.isDir ? Color.accentColor : Color.secondary)
+                                        .frame(width: entry.bytes == 0 ? 0 : max(2, geo.size.width * entry.ratio))
+                                        .animation(.easeOut(duration: 0.2), value: entry.ratio)
+                                        .help("当前已统计占用对比，不代表扫描完成百分比")
                                 }
                             }
                             .frame(height: 4)
@@ -978,23 +889,18 @@ struct DiskEntryRow: View {
                     }
 
                     VStack(alignment: .trailing, spacing: 3) {
-                        if entry.isDir && !entry.sizeComputed {
-                            Text("计算中")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                            Text("—")
-                                .font(.caption2)
-                                .foregroundStyle(.tertiary)
-                        } else {
-                            Text(humanBytes(entry.bytes))
-                                .font(.system(.subheadline, design: .rounded).weight(.semibold))
-                                .monospacedDigit()
-                                .contentTransition(.numericText())
-                            Text(entry.isDir ? "\(entry.fileCount) 项" : relativeTime(entry.modifiedSecs))
-                                .font(.caption2).foregroundStyle(.secondary)
-                        }
+                        Text(entry.isHistorical ? "上次 \(humanBytes(entry.bytes))" : humanBytes(entry.bytes))
+                            .font(.system(.subheadline, design: .rounded).weight(.semibold))
+                            .monospacedDigit()
+                        Text(entry.isHistorical ? "等待本次统计" : entry.isDir
+                             ? (entry.scanState == 2 ? "已完成 · \(entry.fileCount) 项" : entry.scanState == 3 ? "统计受限 · \(entry.fileCount) 项" : entry.scanState == 0 ? "等待统计" : "统计中 · \(entry.fileCount) 项")
+                             : relativeTime(entry.modifiedSecs))
+                            .font(.caption2).foregroundStyle(.secondary)
+                            .lineLimit(1).minimumScaleFactor(0.8)
                     }
-                    .frame(width: 84, alignment: .trailing)
+                    .frame(width: 104, alignment: .trailing)
+                    .help(entry.previousBytes.map { "上次扫描：\(humanBytes($0))；当前显示本次已统计大小。" }
+                          ?? (entry.isHistorical ? "上次扫描结果，正在等待本次统计。" : "本次扫描统计结果"))
 
                     Image(systemName: "chevron.right")
                         .font(.caption2)
@@ -1076,7 +982,7 @@ struct FileInfoView: View {
     let entry: DirEntryInfo
     let onClose: () -> Void
     /// 删除此文件：confirm=true 表示已获危险项二次确认。
-    let onDelete: (_ confirm: Bool) -> Void
+    let onDelete: (_ mode: DeleteMode) -> Void
 
     @State private var info: FileDetail? = nil
     @State private var assessment: DiskDeleteAssessment? = nil
@@ -1159,11 +1065,7 @@ struct FileInfoView: View {
 
                         Button(role: .destructive) {
                             // 危险/受保护项二次确认；否则直接删。受保护项 Rust 侧仍会拒绝。
-                            if assessment?.requiresConfirm ?? true {
-                                showDeleteConfirm = true
-                            } else {
-                                onDelete(false)
-                            }
+                            showDeleteConfirm = true
                         } label: {
                             Label("删除此文件", systemImage: "trash")
                         }
@@ -1183,15 +1085,12 @@ struct FileInfoView: View {
         .clipShape(RoundedRectangle(cornerRadius: 14))
         .shadow(color: .black.opacity(0.25), radius: 20, y: 8)
         .padding(20)
-        .confirmationDialog(
+        .deletionConfirmation(
             "删除「\(entry.name)」？",
             isPresented: $showDeleteConfirm,
-            titleVisibility: .visible
-        ) {
-            Button("删除", role: .destructive) { onDelete(true) }
-            Button("取消", role: .cancel) {}
-        } message: {
-            Text(assessment?.explanation ?? "此操作不可撤销。")
+            message: (assessment?.explanation ?? "请核对所选文件。") + "\n\n" + DeleteMode.explanation
+        ) { mode in
+            onDelete(mode)
         }
         .onAppear {
             let path = entry.path

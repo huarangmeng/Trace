@@ -15,6 +15,7 @@
 
 use std::path::{Component, Path, PathBuf};
 
+use super::{disposition, DeleteMode};
 use crate::rules::{known_sources, RiskLevel};
 
 /// 对某路径的删除评估结果。
@@ -62,17 +63,32 @@ impl DeleteOutcome {
     }
 }
 
-/// 评估某路径的删除风险（纯逻辑、无副作用）。使用当前用户家目录判定保护范围。
+/// 评估某路径的删除风险（只读解析父目录、无写入副作用）。使用当前用户家目录判定保护范围。
 pub fn assess(path: &Path) -> DeleteAssessment {
     assess_in(&home_dir(), path)
 }
 
 /// 评估（指定家目录，便于测试）。
 pub fn assess_in(home: &Path, path: &Path) -> DeleteAssessment {
-    let norm = normalize(path);
+    let lexical = normalize(path);
+    let lexical_protected = is_protected(home, &lexical);
+    // Cheap ancestor resolution for truthful risk labels; do not follow the leaf link.
+    let normalized_home = std::fs::canonicalize(home).unwrap_or_else(|_| normalize(home));
+    let norm = path
+        .parent()
+        .and_then(|p| std::fs::canonicalize(p).ok())
+        .zip(path.file_name())
+        .map(|(p, n)| p.join(n))
+        .unwrap_or_else(|| {
+            lexical
+                .strip_prefix(normalize(home))
+                .map(|p| normalized_home.join(p))
+                .unwrap_or_else(|_| lexical.clone())
+        });
+    let home = normalized_home.as_path();
 
     // 1) 受保护路径：一律拒绝。
-    if is_protected(home, &norm) {
+    if is_protected(home, &norm) || lexical_protected {
         return DeleteAssessment {
             risk: RiskLevel::Dangerous,
             protected: true,
@@ -100,12 +116,44 @@ pub fn assess_in(home: &Path, path: &Path) -> DeleteAssessment {
 /// 删除任意路径：先评估，受保护拒绝、需确认而未确认拒绝，否则删除。
 /// **删除前一定经过 `assess`**，UI 无法绕过。使用当前用户家目录。
 pub fn delete_path(path: &Path, confirm: bool) -> DeleteOutcome {
-    delete_path_in(&home_dir(), path, confirm)
+    delete_path_mode(path, DeleteMode::Permanent, confirm)
+}
+pub fn delete_path_mode(path: &Path, mode: DeleteMode, confirm: bool) -> DeleteOutcome {
+    delete_path_mode_in(&home_dir(), path, mode, confirm)
 }
 
 /// 删除（指定家目录，便于测试）。
+#[cfg(test)]
 pub fn delete_path_in(home: &Path, path: &Path, confirm: bool) -> DeleteOutcome {
-    let assessment = assess_in(home, path);
+    delete_path_mode_in(home, path, DeleteMode::Permanent, confirm)
+}
+
+pub(super) fn delete_path_mode_in(
+    home: &Path,
+    path: &Path,
+    mode: DeleteMode,
+    confirm: bool,
+) -> DeleteOutcome {
+    if assess_in(home, path).protected {
+        return DeleteOutcome::Protected;
+    }
+    let resolved;
+    // Resolve ancestors but not the final symlink: removing a link never removes its target.
+    if !path.is_absolute() {
+        return DeleteOutcome::Protected;
+    }
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+        resolved = match std::fs::canonicalize(parent) {
+            Ok(parent) => parent.join(name),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return DeleteOutcome::NotPresent,
+            Err(_) => return DeleteOutcome::IoError,
+        };
+    } else {
+        return DeleteOutcome::Protected;
+    }
+    let path = resolved.as_path();
+    let canonical_home = std::fs::canonicalize(home).unwrap_or_else(|_| home.into());
+    let assessment = assess_in(&canonical_home, path);
 
     // 受保护：即使 confirm=true 也不删。
     if assessment.protected {
@@ -116,12 +164,15 @@ pub fn delete_path_in(home: &Path, path: &Path, confirm: bool) -> DeleteOutcome 
         return DeleteOutcome::ConfirmRequired;
     }
 
-    if !path.exists() {
-        return DeleteOutcome::NotPresent;
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return DeleteOutcome::NotPresent,
+        Err(_) => return DeleteOutcome::IoError,
+        Ok(_) => {}
     }
-    match remove_path(path) {
+    crate::disk::browser_session::cancel_related(path);
+    match disposition::remove(path, mode) {
         Ok(()) => DeleteOutcome::Deleted,
-        Err(()) => DeleteOutcome::IoError,
+        Err(_) => DeleteOutcome::IoError,
     }
 }
 
@@ -231,22 +282,20 @@ fn heuristic(home: &Path, norm: &Path) -> DeleteAssessment {
         return DeleteAssessment {
             risk: RiskLevel::Safe,
             protected: false,
-            explanation: "看起来是缓存或可重新生成的构建产物，删除后通常会自动重建。"
-                .to_string(),
+            explanation: "看起来是缓存或可重新生成的构建产物，删除后通常会自动重建。".to_string(),
         };
     }
 
     // 用户内容区：Dangerous（可能是不可再生成的个人文件）。
-    const USER_CONTENT: &[&str] = &[
-        "Documents", "Desktop", "Pictures", "Movies", "Music",
-    ];
+    const USER_CONTENT: &[&str] = &["Documents", "Desktop", "Pictures", "Movies", "Music"];
     for dir in USER_CONTENT {
         if norm.starts_with(home.join(dir)) {
             return DeleteAssessment {
                 risk: RiskLevel::Dangerous,
                 protected: false,
-                explanation: "位于个人文档 / 桌面 / 媒体目录，可能是不可再生成的重要文件，请确认后再删除。"
-                    .to_string(),
+                explanation:
+                    "位于个人文档 / 桌面 / 媒体目录，可能是不可再生成的重要文件，请确认后再删除。"
+                        .to_string(),
             };
         }
     }
@@ -257,16 +306,6 @@ fn heuristic(home: &Path, norm: &Path) -> DeleteAssessment {
         protected: false,
         explanation: "未识别为标准缓存，删除前请确认其中不含需要保留的内容。".to_string(),
     }
-}
-
-fn remove_path(path: &Path) -> Result<(), ()> {
-    let meta = std::fs::symlink_metadata(path).map_err(|_| ())?;
-    let res = if meta.is_dir() {
-        std::fs::remove_dir_all(path)
-    } else {
-        std::fs::remove_file(path)
-    };
-    res.map_err(|_| ())
 }
 
 fn home_dir() -> PathBuf {

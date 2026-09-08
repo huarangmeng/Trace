@@ -6,11 +6,11 @@
 //
 // 注意：swift-bridge-build 会解析本文件，桥接文件内避免使用 `//!` 文档注释。
 
-use crate::cleaner::{self, assess, delete_path, CleanPlan, DeleteAssessment};
+use crate::cleaner::{self, assess, CleanPlan, DeleteAssessment};
 use crate::disk::{
     child_dir_names, find_duplicates, find_large_files, get_large_files, list_dir,
-    list_dir_shallow, scan, volume_usage, DirEntry, DuplicateGroup, FlatTree,
-    LargeFile, ScanConfig, ScanProgress, ScanStats, DEFAULT_MIN_SIZE, DEFAULT_TOP_N,
+    list_dir_shallow, scan, volume_usage, DirEntry, DuplicateGroup, FlatTree, LargeFile,
+    ScanConfig, ScanProgress, ScanStats, DEFAULT_MIN_SIZE, DEFAULT_TOP_N,
 };
 use crate::health_number;
 use crate::memory::MemoryOverview;
@@ -101,6 +101,23 @@ mod ffi {
         fn entry_total_bytes(&self) -> u64;
     }
 
+    extern "Rust" {
+        type BrowserScan;
+        fn browser_start(path: &str, reuse: bool) -> BrowserScan;
+        fn browser_cancel(&self);
+        fn browser_snapshot(&self) -> BrowserViewSnapshot;
+    }
+    extern "Rust" {
+        type BrowserViewSnapshot;
+        fn view_listing(&self) -> DirListing;
+        fn view_state(&self, i: u32) -> u32;
+        fn view_done(&self) -> bool;
+        fn view_verified(&self) -> bool;
+        fn view_message(&self) -> String;
+        fn view_bytes(&self) -> u64;
+        fn view_files(&self) -> u64;
+    }
+
     // 可取消的后台全量列举：浅扫首屏之后启动，完成时一次性交付精确目录合计。
     // 句柄释放也会触发取消，避免快速下钻时旧扫描继续抢盘。
     extern "Rust" {
@@ -130,6 +147,20 @@ mod ffi {
         fn scan_large_bytes(&self, i: u32) -> u64;
     }
 
+    extern "Rust" {
+        type DeleteBatch;
+        fn new_delete_batch() -> DeleteBatch;
+        fn add_path(&mut self, path: &str);
+        fn explanation(&self) -> String;
+        fn run(self, mode: u32, confirm: bool) -> DeleteReport;
+    }
+    extern "Rust" {
+        type DeleteReport;
+        fn message(&self) -> String;
+        fn removed_count(&self) -> u32;
+        fn removed_path(&self, index: u32) -> String;
+    }
+
     // 直接子目录名（opaque，廉价）：只 read_dir 一层，不扫子树、不算体积。
     // 供 UI 父子选择联动：取消继承选中时把祖先物化为兄弟根。
     extern "Rust" {
@@ -156,7 +187,7 @@ mod ffi {
     // 删除任意路径（先评估，受保护/未确认则拒绝）。返回结果码：
     // 0=已删除,1=受保护(拒绝),2=需确认,3=不存在,4=IO错误。
     extern "Rust" {
-        fn disk_delete(path: &str, confirm: bool) -> u32;
+        fn disk_delete(path: &str, mode: u32, confirm: bool) -> u32;
     }
 
     // 单个文件/目录的基础信息（按需 stat 一次，实时最新）。供磁盘浏览器点开
@@ -279,7 +310,7 @@ mod ffi {
     // dangerous 来源需 confirm=true。返回结果码：
     // 0=已删除,1=未知来源,2=不存在,3=需确认,4=IO错误。
     extern "Rust" {
-        fn clean_execute(source_id: &str, confirm: bool) -> u32;
+        fn clean_execute(source_id: &str, mode: u32, confirm: bool) -> u32;
     }
 
     // 历史快照（M4）：采集 + 增长归因。
@@ -541,7 +572,12 @@ pub struct DirScanHandle {
 impl DirScanHandle {
     fn scan_listing(&self) -> DirListing {
         DirListing {
-            entries: self.state.entries.lock().map(|e| e.clone()).unwrap_or_default(),
+            entries: self
+                .state
+                .entries
+                .lock()
+                .map(|e| e.clone())
+                .unwrap_or_default(),
             found: true,
             taken_at: 0,
         }
@@ -627,7 +663,10 @@ impl DirScanHandle {
             .large
             .lock()
             .ok()
-            .and_then(|g| g.get(i as usize).map(|f| f.path.to_string_lossy().into_owned()))
+            .and_then(|g| {
+                g.get(i as usize)
+                    .map(|f| f.path.to_string_lossy().into_owned())
+            })
             .unwrap_or_default()
     }
 
@@ -675,10 +714,12 @@ fn disk_list_start(path: &str, reuse_cache: bool) -> DirScanHandle {
             if let Some(entries) = crate::disk::directory_cache::listing(&path) {
                 if !cancel.load(Ordering::Acquire) {
                     worker_state.progress_bytes.store(
-                        entries.iter().map(|e| e.size_bytes).sum(), Ordering::Relaxed,
+                        entries.iter().map(|e| e.size_bytes).sum(),
+                        Ordering::Relaxed,
                     );
                     worker_state.progress_files.store(
-                        entries.iter().map(|e| e.file_count).sum(), Ordering::Relaxed,
+                        entries.iter().map(|e| e.file_count).sum(),
+                        Ordering::Relaxed,
                     );
                     *worker_state.entries.lock().unwrap() = entries;
                     worker_state.complete.store(true, Ordering::Release);
@@ -850,11 +891,7 @@ fn disk_file_info(path: &str) -> DiskFileInfo {
     };
     let is_dir = meta.is_dir();
     // 文件占用用 blocks*512（真实磁盘占用）；目录自身仅其目录项开销。
-    let size_bytes = if is_dir {
-        0
-    } else {
-        meta.blocks() * 512
-    };
+    let size_bytes = if is_dir { 0 } else { meta.blocks() * 512 };
 
     DiskFileInfo {
         exists: true,
@@ -867,10 +904,16 @@ fn disk_file_info(path: &str) -> DiskFileInfo {
     }
 }
 
-fn disk_delete(path: &str, confirm: bool) -> u32 {
+fn disk_delete(path: &str, mode: u32, confirm: bool) -> u32 {
     let path = PathBuf::from(path);
-    let outcome = delete_path(&path, confirm);
-    if outcome == crate::cleaner::DeleteOutcome::Deleted {
+    let Some(mode) = cleaner::DeleteMode::from_code(mode) else {
+        return cleaner::DeleteOutcome::IoError.code();
+    };
+    let outcome = cleaner::delete_path_mode(&path, mode, confirm);
+    if matches!(
+        outcome,
+        cleaner::DeleteOutcome::Deleted | cleaner::DeleteOutcome::IoError
+    ) {
         crate::snapshot::invalidate_browser_cache_related(&path);
         crate::disk::invalidate_related(&path);
         crate::disk::directory_cache::changed(&path);
@@ -1070,7 +1113,11 @@ impl ProcessSnapshot {
         self.tree
             .procs
             .get(i as usize)
-            .map(|p| crate::process::assess_terminate(p.kind, p.uptime_secs).risk.code())
+            .map(|p| {
+                crate::process::assess_terminate(p.kind, p.uptime_secs)
+                    .risk
+                    .code()
+            })
             .unwrap_or(0)
     }
     fn proc_term_requires_confirm(&self, i: u32) -> bool {
@@ -1190,8 +1237,26 @@ fn clean_preview_cached(max_age_secs: i64) -> CleanPreview {
     }
 }
 
-fn clean_execute(source_id: &str, confirm: bool) -> u32 {
-    cleaner::execute(source_id, confirm).code()
+fn clean_execute(source_id: &str, mode: u32, confirm: bool) -> u32 {
+    let Some(mode) = cleaner::DeleteMode::from_code(mode) else {
+        return cleaner::CleanOutcome::IoError.code();
+    };
+    let outcome = cleaner::execute_mode(source_id, mode, confirm);
+    if matches!(
+        outcome,
+        cleaner::CleanOutcome::Deleted | cleaner::CleanOutcome::IoError
+    ) {
+        if let (Some(rule), Some(home)) = (
+            crate::rules::source_by_id(source_id),
+            std::env::var_os("HOME"),
+        ) {
+            let path = rule.resolve(&PathBuf::from(home));
+            crate::snapshot::invalidate_browser_cache_related(&path);
+            crate::disk::invalidate_related(&path);
+            crate::disk::directory_cache::changed(&path);
+        }
+    }
+    outcome.code()
 }
 
 fn snapshot_record() -> u32 {
@@ -1277,4 +1342,147 @@ fn snapshot_growth_recent(window_secs: i64) -> GrowthReport {
         None => Vec::new(),
     };
     GrowthReport { entries }
+}
+
+pub struct DeleteBatch {
+    paths: Vec<PathBuf>,
+}
+pub struct DeleteReport {
+    message: String,
+    removed: Vec<PathBuf>,
+}
+fn new_delete_batch() -> DeleteBatch {
+    DeleteBatch { paths: Vec::new() }
+}
+impl DeleteBatch {
+    fn add_path(&mut self, path: &str) {
+        self.paths.push(path.into());
+    }
+    fn explanation(&self) -> String {
+        let mut dangerous = 0;
+        let mut review = 0;
+        let mut protected = 0;
+        let mut lines = Vec::new();
+        for (i, path) in self.paths.iter().enumerate() {
+            let a = assess(path);
+            if a.protected {
+                protected += 1;
+            } else if a.risk == crate::rules::RiskLevel::Dangerous {
+                dangerous += 1;
+            } else if a.risk == crate::rules::RiskLevel::Review {
+                review += 1;
+            }
+            if i < 4 {
+                lines.push(format!(
+                    "{}：{}",
+                    path.file_name().unwrap_or_default().to_string_lossy(),
+                    a.explanation
+                ));
+            }
+        }
+        lines.push(format!(
+            "共 {} 项：危险 {} 项、需审阅 {} 项、受保护 {} 项。",
+            self.paths.len(),
+            dangerous,
+            review,
+            protected
+        ));
+        lines.join("\n")
+    }
+    fn run(self, mode: u32, confirm: bool) -> DeleteReport {
+        let Some(mode) = cleaner::DeleteMode::from_code(mode) else {
+            return DeleteReport {
+                message: "无效的删除方式，未执行".into(),
+                removed: Vec::new(),
+            };
+        };
+        for path in &self.paths {
+            crate::disk::browser_session::cancel_related(path);
+        }
+        let outcomes = cleaner::batch::delete_many(self.paths, mode, confirm);
+        for (path, outcome) in &outcomes {
+            if matches!(
+                outcome,
+                cleaner::DeleteOutcome::Deleted | cleaner::DeleteOutcome::IoError
+            ) {
+                crate::snapshot::invalidate_browser_cache_related(path);
+                crate::disk::invalidate_related(path);
+                crate::disk::directory_cache::changed(path);
+            }
+        }
+        let message = cleaner::batch::summary(&outcomes, mode);
+        let removed = outcomes
+            .into_iter()
+            .filter_map(|(p, r)| {
+                matches!(
+                    r,
+                    cleaner::DeleteOutcome::Deleted | cleaner::DeleteOutcome::NotPresent
+                )
+                .then_some(p)
+            })
+            .collect();
+        DeleteReport { message, removed }
+    }
+}
+impl DeleteReport {
+    fn message(&self) -> String {
+        self.message.clone()
+    }
+    fn removed_count(&self) -> u32 {
+        self.removed.len() as u32
+    }
+    fn removed_path(&self, index: u32) -> String {
+        self.removed
+            .get(index as usize)
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    }
+}
+
+// Browser navigation subscribes to a shared Rust scan; dropping a page is not cancellation.
+pub struct BrowserScan {
+    job: crate::disk::browser_session::BrowserJob,
+}
+pub struct BrowserViewSnapshot {
+    snapshot: crate::disk::browser_session::Snapshot,
+}
+fn browser_start(path: &str, reuse: bool) -> BrowserScan {
+    BrowserScan {
+        job: crate::disk::browser_session::start(std::path::Path::new(path), reuse),
+    }
+}
+impl BrowserScan {
+    fn browser_cancel(&self) {
+        self.job.cancel();
+    }
+    fn browser_snapshot(&self) -> BrowserViewSnapshot {
+        BrowserViewSnapshot {
+            snapshot: self.job.snapshot(),
+        }
+    }
+}
+impl BrowserViewSnapshot {
+    fn view_listing(&self) -> DirListing {
+        DirListing {
+            entries: self.snapshot.entries.clone(),
+            found: !self.snapshot.path.as_os_str().is_empty(),
+            taken_at: 0,
+        }
+    }
+    fn view_state(&self, i: u32) -> u32 {
+        self.snapshot.states.get(i as usize).copied().unwrap_or(0)
+    }
+    fn view_done(&self) -> bool {
+        self.snapshot.done
+    }
+    fn view_verified(&self) -> bool { self.snapshot.verified }
+    fn view_message(&self) -> String {
+        self.snapshot.message.clone()
+    }
+    fn view_bytes(&self) -> u64 {
+        self.snapshot.entries.iter().map(|e| e.size_bytes).sum()
+    }
+    fn view_files(&self) -> u64 {
+        self.snapshot.entries.iter().map(|e| e.file_count).sum()
+    }
 }

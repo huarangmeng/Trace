@@ -20,6 +20,7 @@ fn now() -> i64 {
 fn bytes(p: &Path) -> &[u8] {
     p.as_os_str().as_bytes()
 }
+#[cfg(test)]
 fn related(a: &Path, b: &Path) -> bool {
     a.starts_with(b) || b.starts_with(a)
 }
@@ -85,9 +86,37 @@ pub fn changed(path: &Path) {
 }
 fn invalidate_locked(s: &mut State, path: &Path) {
     s.revision += 1;
-    s.changes.push_back((s.revision, path.into()));
-    while s.changes.len() > 512 {
-        s.changes.pop_front();
+    record_change(&mut s.changes, s.revision, s.applied, path);
+}
+
+// Compact related changes instead of dropping the journal and invalidating the
+// entire disk. When full, coarsen a deep branch to its parent until entries merge.
+fn record_change(changes: &mut VecDeque<(u64, PathBuf)>, revision: u64, applied: u64, path: &Path) {
+    if let Some((r, _)) = changes
+        .iter_mut()
+        .find(|(r, p)| path.starts_with(p) && (*r > applied || p.as_path() == path))
+    {
+        *r = revision;
+        return;
+    }
+    changes.retain(|(_, p)| !p.starts_with(path));
+    changes.push_back((revision, path.into()));
+    while changes.len() > 512 {
+        let parent = changes
+            .iter()
+            .max_by_key(|(_, p)| p.components().count())
+            .and_then(|(_, p)| p.parent())
+            .unwrap_or(Path::new("/"))
+            .to_path_buf();
+        changes.retain(|(_, p)| !p.starts_with(&parent));
+        if let Some((r, _)) = changes
+            .iter_mut()
+            .find(|(r, p)| parent.starts_with(p) && (*r > applied || *p == parent))
+        {
+            *r = revision;
+        } else {
+            changes.push_back((revision, parent));
+        }
     }
 }
 // Events only append to the bounded journal. Apply them in one transaction when
@@ -97,12 +126,8 @@ fn apply_changes(s: &mut State, c: &mut Connection) -> rusqlite::Result<()> {
         return Ok(());
     }
     let tx = c.transaction()?;
-    if s.changes.front().is_some_and(|(r, _)| *r > s.applied + 1) {
-        tx.execute("UPDATE summaries SET valid=0", [])?;
-    } else {
-        for (_, path) in s.changes.iter().filter(|(r, _)| *r > s.applied) {
-            invalidate(&tx, path)?;
-        }
+    for (_, path) in s.changes.iter().filter(|(r, _)| *r > s.applied) {
+        invalidate(&tx, path)?;
     }
     tx.commit()?;
     s.applied = s.revision;
@@ -127,9 +152,9 @@ fn invalidate(c: &Connection, path: &Path) -> rusqlite::Result<()> {
     }
     Ok(())
 }
+#[cfg(test)]
 fn unchanged(s: &State, revision: u64, root: &Path) -> bool {
     s.watching
-        && !s.changes.front().is_some_and(|(r, _)| *r > revision + 1)
         && !s
             .changes
             .iter()
@@ -141,6 +166,7 @@ struct Totals {
     size: u64,
     files: u64,
     tainted: bool,
+    pending: i64,
 }
 pub(super) struct Stage {
     conn: Connection,
@@ -151,6 +177,8 @@ pub(super) struct Stage {
     revision: u64,
     taken: i64,
     path: PathBuf,
+    aggregated: bool,
+    cache_allowed: bool,
 }
 impl Drop for Stage {
     fn drop(&mut self) {
@@ -163,16 +191,129 @@ impl Stage {
             return None;
         }
         let revision = {
-            let s = state().lock().ok()?;
+            let mut s = state().lock().ok()?;
             if !s.watching {
                 return None;
             }
+            let mut c = open(&db_path()?).ok()?;
+            apply_changes(&mut s, &mut c).ok()?;
             s.revision
         };
         // SQLite's empty filename creates an anonymous, disk-backed temporary DB.
         // SQLite owns its delete-on-close lifecycle, including process crashes.
         Self::at(root, Path::new(""), revision).ok()
     }
+    pub fn live(root: &Path) -> rusqlite::Result<Self> {
+        if let Some(stage) = Self::begin(root) {
+            return Ok(stage);
+        }
+        // Without a healthy watcher this is a private live index, never trusted cache.
+        {
+            let mut s = Self::at(root, Path::new(""), state().lock().unwrap().revision)?;
+            s.cache_allowed = false;
+            Ok(s)
+        }
+    }
+
+    /// Seed clean directory branches using only directory metadata, in bounded batches.
+    /// Convert aggregate cache totals back to direct totals so live drill-down can
+    /// query every descendant without walking the cached files again.
+    pub fn reuse_children(&mut self) -> HashMap<PathBuf, (u64, u64, i64)> {
+        let candidates = clean_children(&self.root);
+        let Some(db) = db_path() else {
+            return HashMap::new();
+        };
+        let Ok(c) = open(&db) else {
+            return HashMap::new();
+        };
+        let mut reused = HashMap::new();
+        for (root, totals) in candidates {
+            if self.seed_branch(&c, &root).is_ok() {
+                self.taken = self.taken.min(totals.2);
+                reused.insert(root, totals);
+            }
+        }
+        reused
+    }
+    fn seed_branch(&mut self, source: &Connection, root: &Path) -> rusqlite::Result<()> {
+        self.flush()?;
+        let mut prefix = bytes(root).to_vec();
+        prefix.push(b'/');
+        let mut upper = prefix.clone();
+        *upper.last_mut().unwrap() += 1;
+        let valid = source.query_row("SELECT COUNT(*) FROM summaries WHERE (path=?1 OR (path>=?2 AND path<?3)) AND (valid=0 OR session!=?4 OR taken<?5)", params![bytes(root),prefix,upper,session(),now()-300], |r| r.get::<_,i64>(0))?;
+        if valid != 0 {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        let mut q = source.prepare("SELECT s.path,s.size-COALESCE((SELECT SUM(c.size) FROM summaries c WHERE c.parent=s.path),0),s.files-COALESCE((SELECT SUM(c.files) FROM summaries c WHERE c.parent=s.path),0) FROM summaries s WHERE s.path=?1 OR (s.path>=?2 AND s.path<?3)")?;
+        let mut rows = q.query(params![bytes(root), prefix, upper])?;
+        let tx = self.conn.transaction()?;
+        let mut depth = self.depth;
+        let mut count = 0;
+        while let Some(row) = rows.next()? {
+            use std::os::unix::ffi::OsStringExt;
+            let path = PathBuf::from(std::ffi::OsString::from_vec(row.get(0)?));
+            let size: i64 = row.get(1)?;
+            let files: i64 = row.get(2)?;
+            if size < 0 || files < 0 {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+            let d = path
+                .strip_prefix(&self.root)
+                .unwrap_or(&path)
+                .components()
+                .count();
+            depth = depth.max(d);
+            tx.execute(
+                "INSERT INTO dirs VALUES (?1,?2,?3,?4,?5,0,0)",
+                params![
+                    bytes(&path),
+                    path.parent().map(bytes),
+                    d as i64,
+                    size,
+                    files
+                ],
+            )?;
+            count += 1;
+        }
+        if count == 0 {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        tx.commit()?;
+        self.depth = depth;
+        Ok(())
+    }
+    pub fn failed(&self) -> bool {
+        self.failed
+    }
+
+    /// Current totals for one subtree. Only directory rows are visited; no file tree is retained.
+    pub fn current(&mut self, path: &Path) -> rusqlite::Result<(u64, u64, bool, bool)> {
+        if self.failed {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        if !self.pending.is_empty() {
+            if let Err(error) = self.flush() {
+                self.failed = true;
+                return Err(error);
+            }
+        }
+        let mut prefix = bytes(path).to_vec();
+        if !prefix.ends_with(b"/") {
+            prefix.push(b'/');
+        }
+        let mut upper = prefix.clone();
+        *upper.last_mut().unwrap() += 1;
+        if self.aggregated {
+            return self.conn.query_row(
+                "SELECT size,files,1,tainted FROM dirs WHERE path=?1",
+                params![bytes(path)],
+                |r| Ok((r.get(0)?, r.get(1)?, true, r.get::<_, i64>(3)? != 0)),
+            );
+        }
+        self.conn.query_row("SELECT COALESCE(SUM(size),0),COALESCE(SUM(files),0), COUNT(*),COALESCE(SUM(pending),0),COALESCE(MAX(tainted),0) FROM dirs WHERE path=?1 OR (path>=?2 AND path<?3)", params![bytes(path),prefix,upper], |r| Ok((r.get(0)?,r.get(1)?,r.get::<_,i64>(2)? > 0 && r.get::<_,i64>(3)? == 0,r.get::<_,i64>(4)? != 0)))
+    }
+
     fn at(root: &Path, path: &Path, revision: u64) -> rusqlite::Result<Self> {
         let conn = Connection::open(path)?;
         conn.execute_batch(
@@ -180,7 +321,7 @@ impl Stage {
             PRAGMA cache_size=-1024; PRAGMA mmap_size=0; PRAGMA temp_store=FILE;
             PRAGMA max_page_count=65536;
             CREATE TABLE dirs(path BLOB PRIMARY KEY, parent BLOB, depth INTEGER,
-                size INTEGER, files INTEGER, tainted INTEGER) WITHOUT ROWID;
+                size INTEGER, files INTEGER, tainted INTEGER, pending INTEGER) WITHOUT ROWID;
             CREATE INDEX parents ON dirs(parent); CREATE INDEX depths ON dirs(depth);",
         )?;
         Ok(Self {
@@ -192,6 +333,8 @@ impl Stage {
             revision,
             taken: i64::MAX,
             path: path.into(),
+            aggregated: false,
+            cache_allowed: true,
         })
     }
     pub fn observe(&mut self, event: &WalkEvent) {
@@ -206,7 +349,10 @@ impl Stage {
                 path, size, nlink, ..
             } => {
                 if let Some(parent) = path.parent() {
-                    let t = self.pending.entry(parent.into()).or_default();
+                    if !self.pending.contains_key(parent) {
+                        self.pending.insert(parent.into(), Totals::default());
+                    }
+                    let t = self.pending.get_mut(parent).unwrap();
                     t.size += size;
                     t.files += 1;
                     t.tainted |= *nlink > 1;
@@ -226,6 +372,12 @@ impl Stage {
             WalkEvent::Error { path } => {
                 self.pending.entry(path.clone()).or_default().tainted = true;
             }
+            WalkEvent::Scheduled { path } => {
+                self.pending.entry(path.clone()).or_default().pending += 1
+            }
+            WalkEvent::Finished { path } => {
+                self.pending.entry(path.clone()).or_default().pending -= 1
+            }
             WalkEvent::Tick => {}
         }
         if self.pending.len() >= 512 && self.flush().is_err() {
@@ -236,9 +388,9 @@ impl Stage {
         let tx = self.conn.transaction()?;
         {
             let mut stmt = tx.prepare_cached(
-                "INSERT INTO dirs VALUES (?1,?2,?3,?4,?5,?6)
+                "INSERT INTO dirs VALUES (?1,?2,?3,?4,?5,?6,?7)
                 ON CONFLICT(path) DO UPDATE SET size=size+excluded.size,
-                    files=files+excluded.files, tainted=MAX(tainted,excluded.tainted)",
+                    files=files+excluded.files, tainted=MAX(tainted,excluded.tainted), pending=pending+excluded.pending",
             )?;
             for (path, t) in self.pending.drain() {
                 let depth = path
@@ -253,7 +405,8 @@ impl Stage {
                     depth as i64,
                     t.size as i64,
                     t.files as i64,
-                    t.tainted as i64
+                    t.tainted as i64,
+                    t.pending
                 ])?;
             }
         }
@@ -275,28 +428,50 @@ impl Stage {
                 tainted=MAX(tainted,COALESCE((SELECT MAX(c.tainted) FROM dirs c WHERE c.parent=p.path),0))
                 WHERE depth=?1", params![depth as i64])?;
         }
-        tx.commit()
+        tx.commit()?;
+        self.aggregated = true;
+        Ok(())
     }
     pub fn finish(mut self, cancel: &std::sync::atomic::AtomicBool) {
-        if self.failed
-            || cancel.load(std::sync::atomic::Ordering::Acquire)
-            || self.aggregate(Some(cancel)).is_err()
-        {
+        self.complete(cancel);
+    }
+    pub fn complete(&mut self, cancel: &std::sync::atomic::AtomicBool) {
+        if self.failed || cancel.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        if self.aggregate(Some(cancel)).is_err() {
+            self.failed = true;
+            return;
+        }
+        if !self.cache_allowed {
             return;
         }
         let mut s = state().lock().unwrap();
-        if cancel.load(std::sync::atomic::Ordering::Acquire)
-            || !unchanged(&s, self.revision, &self.root)
-        {
+        if cancel.load(std::sync::atomic::Ordering::Acquire) || !s.watching {
             return;
         }
         if let Some(path) = db_path() {
             if let Ok(mut c) = open(&path) {
-                if apply_changes(&mut s, &mut c).is_ok() {
-                    let _ = self.publish(&path);
+                if self.publish_observed(&path, &mut c, &mut s).is_err() {
+                    s.watching = false;
                 }
             }
         }
+    }
+    // Caller holds the watcher state lock across publish and invalidation.
+    fn publish_observed(
+        &self,
+        path: &Path,
+        c: &mut Connection,
+        s: &mut State,
+    ) -> rusqlite::Result<()> {
+        apply_changes(s, c)?;
+        self.publish(path)?;
+        let tx = c.transaction()?;
+        for (_, changed) in s.changes.iter().filter(|(r, _)| *r > self.revision) {
+            invalidate(&tx, changed)?;
+        }
+        tx.commit()
     }
     fn publish(&self, path: &Path) -> rusqlite::Result<()> {
         drop(open(path)?);
@@ -513,6 +688,78 @@ mod tests {
         fs::remove_dir_all(temp).unwrap();
     }
     #[test]
+    fn publication_preserves_stable_siblings_during_event_flood() {
+        let temp = fixture("busy-publish");
+        let root = temp.join("tree");
+        fs::create_dir_all(root.join("clean")).unwrap();
+        fs::create_dir_all(root.join("busy")).unwrap();
+        fs::write(root.join("clean/file"), [1; 4096]).unwrap();
+        fs::write(root.join("busy/file"), [2; 4096]).unwrap();
+        let db = temp.join("cache.db");
+        let mut c = open(&db).unwrap();
+        let mut state = State {
+            watching: true,
+            revision: 0,
+            applied: 0,
+            changes: VecDeque::new(),
+        };
+        invalidate_locked(&mut state, Path::new("/"));
+        apply_changes(&mut state, &mut c).unwrap();
+        let mut scan = stage(&root, &temp);
+        scan.revision = state.revision;
+        for i in 0..2000 {
+            invalidate_locked(&mut state, &root.join(format!("busy/file{i}")));
+        }
+        scan.publish_observed(&db, &mut c, &mut state).unwrap();
+        assert!(read_listing(&c, &root).is_none());
+        assert!(read_listing(&c, &root.join("busy")).is_none());
+        assert!(read_listing(&c, &root.join("clean")).is_some());
+        assert!(state.changes.len() <= 512);
+        drop(scan);
+        drop(c);
+        fs::remove_dir_all(temp).unwrap();
+    }
+    #[test]
+    fn live_completion_is_per_subtree_and_cached_seed_is_queryable() {
+        let temp = fixture("live-state");
+        let root = temp.join("tree");
+        fs::create_dir_all(root.join("a/nested")).unwrap();
+        fs::create_dir_all(root.join("b")).unwrap();
+        fs::write(root.join("a/nested/f"), [1; 4096]).unwrap();
+        let db = temp.join("cache.db");
+        let complete = stage(&root, &temp);
+        complete.publish(&db).unwrap();
+        let c = open(&db).unwrap();
+        let mut live = Stage::at(&root, Path::new(""), 0).unwrap();
+        live.observe(&WalkEvent::Scheduled { path: root.clone() });
+        live.observe(&WalkEvent::Scheduled {
+            path: root.join("b"),
+        });
+        live.seed_branch(&c, &root.join("a")).unwrap();
+        assert_eq!(
+            live.current(&root.join("a")).unwrap(),
+            (4096, 1, true, false)
+        );
+        assert_eq!(
+            live.current(&root.join("a/nested")).unwrap(),
+            (4096, 1, true, false)
+        );
+        assert!(!live.current(&root).unwrap().2);
+        live.observe(&WalkEvent::Finished {
+            path: root.join("b"),
+        });
+        assert!(live.current(&root.join("b")).unwrap().2);
+        assert!(!live.current(&root).unwrap().2);
+        live.observe(&WalkEvent::Finished { path: root.clone() });
+        assert!(live.current(&root).unwrap().2);
+        live.aggregate(None).unwrap();
+        assert_eq!(live.current(&root).unwrap(), (4096, 1, true, false));
+        drop(live);
+        drop(complete);
+        drop(c);
+        fs::remove_dir_all(temp).unwrap();
+    }
+    #[test]
     fn hardlinks_expiry_and_sessions_never_reuse_inaccurate_totals() {
         let temp = fixture("hardlinks");
         let root = temp.join("tree");
@@ -561,8 +808,8 @@ mod tests {
         for i in 0..600 {
             invalidate_locked(&mut s, Path::new(&format!("/unrelated/{i}")));
         }
-        assert_eq!(s.changes.len(), 512);
-        assert!(!unchanged(&s, 0, Path::new("/tree")));
+        assert!(s.changes.len() <= 512);
+        assert!(unchanged(&s, 0, Path::new("/tree")));
         assert!(unchanged(&s, 599, Path::new("/tree")));
         for p in ["/a", "/a/child", "/ab"] {
             c.execute(
@@ -576,7 +823,7 @@ mod tests {
             c.query_row("SELECT COUNT(*) FROM summaries WHERE valid=1", [], |r| r
                 .get::<_, i64>(0))
                 .unwrap(),
-            0
+            3
         );
         c.execute("UPDATE summaries SET valid=1", []).unwrap();
         invalidate(&c, Path::new("/a")).unwrap();
@@ -585,6 +832,18 @@ mod tests {
                 .get::<_, i64>(0))
                 .unwrap(),
             1
+        );
+        invalidate_locked(&mut s, Path::new("/"));
+        apply_changes(&mut s, &mut c).unwrap();
+        assert!(!unchanged(&s, 600, Path::new("/tree")));
+        c.execute("UPDATE summaries SET valid=1", []).unwrap();
+        invalidate_locked(&mut s, Path::new("/unrelated/new"));
+        apply_changes(&mut s, &mut c).unwrap();
+        assert_eq!(
+            c.query_row("SELECT COUNT(*) FROM summaries WHERE valid=1", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            3
         );
         drop(c);
         fs::remove_dir_all(temp).unwrap();

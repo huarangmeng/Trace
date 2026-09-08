@@ -238,6 +238,9 @@ struct DirEntryInfo: Identifiable {
 
     /// 目录占用是否已算出。文件恒为 true；目录在浅扫阶段为 false，后台补齐后置 true。
     var sizeComputed: Bool = true
+    var scanState: UInt32 = 2
+    var previousBytes: UInt64? = nil
+    var isHistorical: Bool = false
 
     var ratio: Double = 0 // 占当前层合计的比例（由门面填充，供占比条使用）
 }
@@ -246,6 +249,44 @@ struct DirEntryInfo: Identifiable {
 struct ScanProgressInfo {
     var bytes: UInt64 = 0
     var files: UInt64 = 0
+}
+
+struct BrowserSnapshotInfo {
+    let entries: [DirEntryInfo]
+    let found: Bool
+    let done: Bool
+    let verified: Bool
+    let progress: ScanProgressInfo
+    let message: String
+}
+
+final class BrowserScanJob {
+    private let handle: BrowserScan
+    init(path: String, reuseCache: Bool) { handle = browser_start(path, reuseCache) }
+    func cancel() { handle.browser_cancel() }
+    func snapshot() -> BrowserSnapshotInfo {
+        let view = handle.browser_snapshot()
+        let listing = view.view_listing()
+        let count = listing.entry_count()
+        var maxBytes: UInt64 = 0
+        for i in 0..<count { maxBytes = max(maxBytes, listing.entry_bytes(i)) }
+        var entries: [DirEntryInfo] = []
+        for i in 0..<count {
+            let path = listing.entry_path(i).toString()
+            let bytes = listing.entry_bytes(i)
+            let state = view.view_state(i)
+            entries.append(DirEntryInfo(
+                id: path, name: listing.entry_name(i).toString(), path: path,
+                isDir: listing.entry_is_dir(i), bytes: bytes,
+                fileCount: listing.entry_file_count(i), modifiedSecs: listing.entry_modified(i),
+                category: EntryCategory(rawValue: listing.entry_category(i)) ?? .other,
+                sizeComputed: state == 2, scanState: state,
+                ratio: maxBytes == 0 ? 0 : Double(bytes) / Double(maxBytes)
+            ))
+        }
+        return BrowserSnapshotInfo(entries: entries, found: listing.listing_found(), done: view.view_done(), verified: view.view_verified(),
+            progress: ScanProgressInfo(bytes: view.view_bytes(), files: view.view_files()), message: view.view_message().toString())
+    }
 }
 
 /// 可取消的后台目录流式扫描任务。封装 swift-bridge 生成类型，避免 UI 泄露 FFI 细节。
@@ -286,7 +327,7 @@ final class DiskScanJob {
         return out
     }
 
-    /// 扫描中的部分结果：目录合计仍在累计，标记 sizeComputed=false 以便 UI 显示占位。
+    /// 扫描中的部分结果：目录合计仍在累计，标记 sizeComputed=false，UI 显示累计值并标注统计中。
     func partialResult() -> [DirEntryInfo] {
         readSnapshot(computed: false)
     }
@@ -347,6 +388,18 @@ struct DiskDeleteAssessment {
         default: return "—"
         }
     }
+}
+
+enum DeleteMode: UInt32, Sendable {
+    case trash = 0
+    case permanent = 1
+    var actionTitle: String { self == .trash ? "移到废纸篓" : "直接删除（不可撤销）" }
+    var completedTitle: String { self == .trash ? "已移到废纸篓" : "已直接删除" }
+    static let explanation = "移到废纸篓可以恢复，但不会立即释放磁盘空间。直接删除不可撤销；文件较多时需要等待。受保护目录始终跳过。"
+}
+struct DeleteBatchResult: Sendable {
+    let message: String
+    let removed: Set<String>
 }
 
 /// 删除任意路径的结果码（对齐 Rust DeleteOutcome::code）。
@@ -554,8 +607,8 @@ enum TraceCore {
 
     /// 执行清理。dangerous 需 confirm=true。
     @discardableResult
-    static func cleanExecute(_ sourceID: String, confirm: Bool) -> CleanResult {
-        let code = clean_execute(sourceID, confirm)
+    static func cleanExecute(_ sourceID: String, mode: DeleteMode, confirm: Bool) -> CleanResult {
+        let code = clean_execute(sourceID, mode.rawValue, confirm)
         return CleanResult(rawValue: code) ?? .ioError
     }
 
@@ -741,7 +794,7 @@ enum TraceCore {
         )
     }
 
-    /// 评估某路径的删除风险（分级 + 解释 + 是否受保护/需确认）。纯逻辑，很快。
+    /// 评估某路径的删除风险（分级 + 解释 + 是否受保护/需确认）。只读解析父目录。
     static func assessDelete(_ path: String) -> DiskDeleteAssessment {
         let a = disk_assess(path)
         return DiskDeleteAssessment(
@@ -754,8 +807,23 @@ enum TraceCore {
 
     /// 删除任意路径（Rust 侧先评估：受保护/未确认会被拒绝）。
     @discardableResult
-    static func deletePath(_ path: String, confirm: Bool) -> DiskDeleteResult {
-        let code = disk_delete(path, confirm)
+    static func deletionExplanation(_ paths: [String]) -> String {
+        let batch = new_delete_batch()
+        for path in paths { batch.add_path(path) }
+        return batch.explanation().toString()
+    }
+
+    static func deletePaths(_ paths: [String], mode: DeleteMode, confirm: Bool) -> DeleteBatchResult {
+        let batch = new_delete_batch()
+        for path in paths { batch.add_path(path) }
+        let report = batch.run(mode.rawValue, confirm)
+        var removed = Set<String>()
+        for i in 0..<report.removed_count() { removed.insert(report.removed_path(i).toString()) }
+        return DeleteBatchResult(message: report.message().toString(), removed: removed)
+    }
+
+    static func deletePath(_ path: String, mode: DeleteMode, confirm: Bool) -> DiskDeleteResult {
+        let code = disk_delete(path, mode.rawValue, confirm)
         return DiskDeleteResult(rawValue: code) ?? .ioError
     }
 

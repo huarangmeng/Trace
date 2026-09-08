@@ -1,9 +1,7 @@
 //! cleaner 单测：在临时"假家目录"里构造已知来源的固定路径，
 //! 验证预览发现、安全删除、确认门槛、越权保护。**不碰真实用户文件**。
 
-use super::{
-    assess_in, delete_path_in, execute_in, preview_in, CleanOutcome, DeleteOutcome,
-};
+use super::{assess_in, delete_path_in, execute_in, preview_in, CleanOutcome, DeleteOutcome};
 use crate::rules::RiskLevel;
 use std::fs;
 use std::io::Write;
@@ -212,4 +210,50 @@ fn delete_blocks_traversal_escape() {
     let out = delete_path_in(&home, &escape, true);
     assert_eq!(out, DeleteOutcome::Protected, "词法归一后应命中系统保护");
     fs::remove_dir_all(&home).ok();
+}
+
+#[test]
+fn both_modes_enforce_protection_and_confirmation() {
+    use super::{explorer_delete::delete_path_mode_in, DeleteMode};
+    let home = fake_home("modes");
+    let file = home.join("Documents/important.txt");
+    write_file(&file, 32);
+    for mode in [DeleteMode::Trash, DeleteMode::Permanent] {
+        assert_eq!(
+            delete_path_mode_in(&home, &home, mode, true),
+            DeleteOutcome::Protected
+        );
+        assert_eq!(
+            delete_path_mode_in(&home, &file, mode, false),
+            DeleteOutcome::ConfirmRequired
+        );
+        assert!(file.exists());
+    }
+    assert!(DeleteMode::from_code(2).is_none());
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn symlink_ancestors_cannot_hide_risk_and_dangling_leaf_is_removed() {
+    use super::{explorer_delete::delete_path_mode_in, DeleteMode};
+    use std::os::unix::fs::symlink;
+    let home = fake_home("links");
+    write_file(&home.join("Documents/important.txt"), 32);
+    fs::create_dir_all(home.join("Library/Caches")).unwrap();
+    symlink(home.join("Documents"), home.join("Library/Caches/alias")).unwrap();
+    let alias = home.join("Library/Caches/alias/important.txt");
+    assert_eq!(assess_in(&home, &alias).risk, RiskLevel::Dangerous);
+    assert_eq!(
+        delete_path_mode_in(&home, &alias, DeleteMode::Permanent, false),
+        DeleteOutcome::ConfirmRequired
+    );
+    let link = home.join("Library/Caches/dangling");
+    symlink(home.join("missing-target"), &link).unwrap();
+    assert_eq!(
+        delete_path_mode_in(&home, &link, DeleteMode::Permanent, true),
+        DeleteOutcome::Deleted
+    );
+    assert!(fs::symlink_metadata(link).is_err());
+    assert!(home.join("Documents/important.txt").exists());
+    fs::remove_dir_all(home).unwrap();
 }

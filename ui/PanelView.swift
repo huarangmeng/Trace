@@ -181,16 +181,16 @@ final class PanelModel: ObservableObject {
     }
 
     /// 执行清理并刷新列表。
-    func clean(_ source: CleanSource, confirm: Bool) {
+    func clean(_ source: CleanSource, mode: DeleteMode, confirm: Bool) {
         let id = source.id
         let name = source.name
         Task {
-            let result = await Self.runClean(id, confirm)
+            let result = await Self.runClean(id, mode, confirm)
             let list = await Self.fetchCleanSources()
             let mem = await Self.fetchMemory()
             self.sources = list
             self.memory = mem
-            self.lastMessage = "\(name)：\(result.message)"
+            self.lastMessage = "\(name)：\(result == .deleted ? mode.completedTitle : result.message)"
         }
     }
 
@@ -204,8 +204,8 @@ final class PanelModel: ObservableObject {
     private static func fetchCleanSources() async -> [CleanSource] {
         await Task.detached(priority: .userInitiated) { TraceCore.cleanPreview() }.value
     }
-    private static func runClean(_ id: String, _ confirm: Bool) async -> CleanResult {
-        await Task.detached(priority: .userInitiated) { TraceCore.cleanExecute(id, confirm: confirm) }.value
+    private static func runClean(_ id: String, _ mode: DeleteMode, _ confirm: Bool) async -> CleanResult {
+        await Task.detached(priority: .userInitiated) { TraceCore.cleanExecute(id, mode: mode, confirm: confirm) }.value
     }
     // 手动采集心跳（不受间隔/压力节流，决策仍在 Rust）。
     private static func runManualTick() async -> TickOutcome {
@@ -234,20 +234,37 @@ struct PanelView: View {
     /// 是否处于内存详情页（点 Memory 进入，返回回到概览）。
     @State private var showingMemoryDetail = false
 
+    @State private var pendingClean: CleanSource? = nil
+
     var body: some View {
-        if let root = diskExplorerRoot {
-            DiskExplorerView(root: root) {
-                diskExplorerRoot = nil
+        Group {
+            if let root = diskExplorerRoot {
+                DiskExplorerView(root: root) {
+                    diskExplorerRoot = nil
+                }
+            } else if showingMemoryDetail {
+                MemoryDetailView {
+                    showingMemoryDetail = false
+                    // 返回后刷新概览内存（可能刚终止了进程）。
+                    model.refreshMemory()
+                }
+            } else {
+                overview
             }
-        } else if showingMemoryDetail {
-            MemoryDetailView {
-                showingMemoryDetail = false
-                // 返回后刷新概览内存（可能刚终止了进程）。
-                model.refreshMemory()
-            }
-        } else {
-            overview
         }
+        .frame(width: 380)
+        .background(Color(nsColor: .windowBackgroundColor))
+        .deletionConfirmation(
+            pendingClean.map { "处理「\($0.name)」（\(humanBytes($0.bytes))）？" } ?? "",
+            isPresented: Binding(
+                get: { pendingClean != nil },
+                set: { if !$0 { pendingClean = nil } }
+            ),
+            message: (pendingClean?.explanation ?? "") + "\n\n" + DeleteMode.explanation
+        ) { mode in
+            if let source = pendingClean { model.clean(source, mode: mode, confirm: true) }
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 12))
     }
 
     private var overview: some View {
@@ -270,7 +287,7 @@ struct PanelView: View {
                         diskExplorerRoot = path
                     }
                     Divider()
-                    CleanupSection(model: model)
+                    CleanupSection(model: model) { pendingClean = $0 }
                 }
                 .padding(14)
                 .animation(.easeInOut(duration: 0.25), value: model.hasFullDiskAccess)

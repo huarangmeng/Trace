@@ -33,6 +33,7 @@ final class DiskScanModel: ObservableObject {
     private var largeScan: DiskScanJob?
     /// 大文件扫描代次：切 tab/重扫自增，旧轮询据此丢弃。
     private var largeGen = 0
+    private var duplicateGen = 0
 
     init(root: String) { self.root = root }
 
@@ -68,8 +69,11 @@ final class DiskScanModel: ObservableObject {
             startLargeScan(path)
         case .duplicate:
             scanning = true
+            duplicateGen += 1
+            let gen = duplicateGen
             Task {
                 let groups = await Self.fetchDuplicates(path)
+                guard gen == self.duplicateGen else { return }
                 if self.mode == target { self.duplicates = groups }
                 self.scanned.insert(target)
                 if self.mode == target { self.scanning = false }
@@ -108,30 +112,28 @@ final class DiskScanModel: ObservableObject {
         }
     }
 
-    /// 删除一批路径（走 Rust 安全链路：受保护/未确认会被拒绝），完成后重扫当前模式。
-    func delete(_ paths: [String], confirm: Bool) {
-        guard !paths.isEmpty else { return }
+    /// 删除一批路径（走 Rust 安全链路：受保护/未确认会被拒绝），完成后移除已处理项，避免隐式重扫文件内容。
+    func delete(_ paths: [String], disposition: DeleteMode, confirm: Bool) {
+        guard !deleting, !paths.isEmpty else { return }
         deleting = true
-        let target = mode
+        cancelScans()
         Task {
-            let summary = await Self.runDelete(paths, confirm: confirm)
+            let report = await Task.detached(priority: .userInitiated) {
+                TraceCore.deletePaths(paths, mode: disposition, confirm: confirm)
+            }.value
+            self.largeFiles.removeAll { report.removed.contains($0.path) }
+            // Do not leave stale duplicate counts after removing members. An explicit
+            // refresh can discover remaining groups without silently rereading contents.
+            self.duplicates.removeAll { !report.removed.isDisjoint(with: $0.paths) }
             self.deleting = false
-            self.lastMessage = summary
-            // 删除会改变结果，标记当前模式需重扫并立即刷新。
-            self.scanned.remove(target)
-            if self.mode == target { self.rescan() }
+            self.scanning = false
+            self.lastMessage = report.message + "；刷新可补全结果"
         }
-    }
-
-    /// 某路径是否需要二次确认（危险/受保护）。
-    static func needsConfirm(_ paths: [String]) async -> Bool {
-        await Task.detached(priority: .userInitiated) {
-            paths.contains { TraceCore.assessDelete($0).requiresConfirm }
-        }.value
     }
 
     /// 关闭面板时取消进行中的大文件流式扫描，避免后台继续抢盘。
     func cancelScans() {
+        duplicateGen += 1
         largeGen += 1
         largeScan?.cancel()
         largeScan = nil
@@ -147,26 +149,7 @@ final class DiskScanModel: ObservableObject {
     private static func fetchDuplicates(_ path: String) async -> [DuplicateGroup] {
         await Task.detached(priority: .userInitiated) { TraceCore.duplicates(path) }.value
     }
-    private static func runDelete(_ paths: [String], confirm: Bool) async -> String {
-        await Task.detached(priority: .userInitiated) {
-            var deleted = 0, protectedN = 0, blocked = 0, failed = 0
-            for p in paths {
-                switch TraceCore.deletePath(p, confirm: confirm) {
-                case .deleted: deleted += 1
-                case .protectedPath: protectedN += 1
-                case .confirmRequired: blocked += 1
-                case .notPresent: deleted += 1
-                case .ioError: failed += 1
-                }
-            }
-            var parts: [String] = []
-            if deleted > 0 { parts.append("已删除 \(deleted) 项") }
-            if protectedN > 0 { parts.append("受保护跳过 \(protectedN) 项") }
-            if blocked > 0 { parts.append("待确认 \(blocked) 项") }
-            if failed > 0 { parts.append("失败 \(failed) 项") }
-            return parts.isEmpty ? "无变化" : parts.joined(separator: "，")
-        }.value
-    }
+
 }
 
 /// 大文件 / 重复文件扫描面板（磁盘浏览器内覆盖层呈现，风格对齐 FileInfoView）。
@@ -177,6 +160,7 @@ struct DiskScanView: View {
     /// 待确认删除的目标路径（危险/受保护时弹二次确认）。
     @State private var pendingDelete: [String] = []
     @State private var showDeleteConfirm = false
+    @State private var deletionRisk = ""
 
     init(root: String, onClose: @escaping () -> Void) {
         _model = StateObject(wrappedValue: DiskScanModel(root: root))
@@ -214,18 +198,13 @@ struct DiskScanView: View {
         .padding(20)
         .onAppear { model.scanIfNeeded() }
         .onDisappear { model.cancelScans() }
-        .confirmationDialog(
+        .deletionConfirmation(
             "删除选中的 \(pendingDelete.count) 项？",
             isPresented: $showDeleteConfirm,
-            titleVisibility: .visible
-        ) {
-            Button("删除", role: .destructive) {
-                model.delete(pendingDelete, confirm: true)
-                pendingDelete = []
-            }
-            Button("取消", role: .cancel) { pendingDelete = [] }
-        } message: {
-            Text("含危险或受保护项。受保护的系统/账户目录会被自动跳过，其余按安全链路删除，操作不可撤销。")
+            message: deletionRisk + "\n\n" + DeleteMode.explanation
+        ) { mode in
+            model.delete(pendingDelete, disposition: mode, confirm: true)
+            pendingDelete = []
         }
     }
 
@@ -348,16 +327,15 @@ struct DiskScanView: View {
             .frame(maxWidth: .infinity).padding(.vertical, 26)
     }
 
-    /// 发起删除：先按 rules 评估是否需二次确认，需则弹框，否则直接删。
+    /// 发起删除：展示 Rust 风险评估，并让用户明确选择处理方式。
     private func requestDelete(_ paths: [String]) {
-        guard !paths.isEmpty else { return }
+        guard !model.deleting, !paths.isEmpty else { return }
         Task {
-            if await DiskScanModel.needsConfirm(paths) {
-                pendingDelete = paths
-                showDeleteConfirm = true
-            } else {
-                model.delete(paths, confirm: false)
-            }
+            deletionRisk = await Task.detached(priority: .userInitiated) {
+                TraceCore.deletionExplanation(paths)
+            }.value
+            pendingDelete = paths
+            showDeleteConfirm = true
         }
     }
 }

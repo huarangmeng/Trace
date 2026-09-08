@@ -49,7 +49,7 @@ Rust Core  +  SwiftUI UI  +  SQLite
 Trace/
 ├── core/                 # Rust Core（业务核心，先看这里）
 │   ├── memory/           # 内存分析：Mach host_statistics64 + sysctl
-│   ├── disk/             # 磁盘分析：walk / metadata / scanner / directory_cache / duplicates / large_files
+│   ├── disk/             # 磁盘分析：walk / browser_session / directory_cache / duplicates / large_files
 │   ├── process/          # 进程分析：libproc 进程树 + 分类
 │   ├── cleaner/          # 清理引擎：preview + execute（路径由 rules 解析）
 │   ├── rules/            # 风险规则：来源注册表 + safe/review/dangerous（★ 最关键）
@@ -59,7 +59,7 @@ Trace/
 │   ├── TraceApp.swift    #   入口（菜单栏图标 + 面板 + 装配采集调度器）
 │   ├── FFIBridge.swift   #   FFI 门面（取数 + 类型转换）
 │   ├── PanelView.swift   #   弹出面板 + 共享状态（三数字概览）
-│   ├── DiskExplorerView.swift # 磁盘浏览器（缓存优先两阶段扫描 + 下钻/筛选/选择）
+│   ├── DiskExplorerView.swift # 磁盘浏览器（订阅共享扫描 + 历史对照 + 下钻/筛选/选择）
 │   ├── GrowthView.swift  #   增长归因"谁占的"（时间窗 1h/24h/7d）
 │   ├── CleanupView.swift #   清理卡片（风险色标 + 解释 + 确认）
 │   ├── SnapshotScheduler.swift #   采集调度触发器（心跳/启动/唤醒/突发，只敲不决策）

@@ -35,7 +35,15 @@ pub(crate) enum WalkEvent {
         nlink: u64,
     },
     /// 进入了一个目录（用于计数）。
-    Dir { path: PathBuf },
+    Dir {
+        path: PathBuf,
+    },
+    Scheduled {
+        path: PathBuf,
+    },
+    Finished {
+        path: PathBuf,
+    },
     /// Timer tick, including during slow/empty/error-only directories.
     Tick,
     CachedDir {
@@ -45,7 +53,9 @@ pub(crate) enum WalkEvent {
         taken: i64,
     },
     /// 遍历某路径出错（权限等），跳过但计数。
-    Error { path: PathBuf },
+    Error {
+        path: PathBuf,
+    },
 }
 
 /// 共享目录任务队列 + 未完成计数，用于并行遍历的任务分发与终止检测。
@@ -57,7 +67,7 @@ struct Queue {
 }
 
 struct QueueInner {
-    stack: Vec<PathBuf>,
+    stack: std::collections::VecDeque<PathBuf>,
     /// 所有 worker 都应停止（遍历完成）。
     done: bool,
 }
@@ -66,7 +76,7 @@ impl Queue {
     fn new(root: PathBuf) -> Arc<Self> {
         Arc::new(Self {
             inner: Mutex::new(QueueInner {
-                stack: vec![root],
+                stack: std::collections::VecDeque::from([root]),
                 done: false,
             }),
             cv: Condvar::new(),
@@ -83,7 +93,7 @@ impl Queue {
             return Err(dir);
         }
         self.pending.fetch_add(1, Ordering::SeqCst);
-        g.stack.push(dir);
+        g.stack.push_back(dir);
         self.cv.notify_one();
         Ok(())
     }
@@ -91,7 +101,7 @@ impl Queue {
     fn pop(&self) -> Option<PathBuf> {
         let mut g = self.inner.lock().unwrap();
         loop {
-            if let Some(dir) = g.stack.pop() {
+            if let Some(dir) = g.stack.pop_front() {
                 return Some(dir);
             }
             if g.done {
@@ -168,6 +178,9 @@ fn walk_parallel_inner<F: FnMut(WalkEvent)>(
     const BATCH: usize = 64;
     let (tx, rx) = sync_channel::<Vec<WalkEvent>>((config.channel_capacity / BATCH).max(1));
 
+    consume(WalkEvent::Scheduled {
+        path: config.root.clone(),
+    });
     let root_dev = fs::symlink_metadata(&config.root).ok().map(|m| m.dev());
     let queue = Queue::new(config.root.clone());
     let threads = config.threads.max(1);
@@ -276,6 +289,7 @@ fn process_dir(
         Ok(r) => r,
         Err(_) => {
             tx.send(WalkEvent::Error { path: dir.clone() });
+            tx.send(WalkEvent::Finished { path: dir.clone() });
             return;
         }
     };
@@ -287,6 +301,9 @@ fn process_dir(
         }
         let entry = match reader.next() {
             None => {
+                tx.send(WalkEvent::Finished {
+                    path: current.clone(),
+                });
                 frames.pop();
                 continue;
             }
@@ -311,13 +328,21 @@ fn process_dir(
                 });
                 continue;
             }
+            tx.send(WalkEvent::Scheduled {
+                path: entry.path.clone(),
+            });
+            // The consumer must see registration before another worker can finish it.
+            tx.flush();
             if let Err(path) = queue.push(entry.path) {
                 match Reader::open(&path, false) {
                     Ok(r) => {
                         tx.send(WalkEvent::Dir { path: path.clone() });
                         frames.push((path, r));
                     }
-                    Err(_) => tx.send(WalkEvent::Error { path }),
+                    Err(_) => {
+                        tx.send(WalkEvent::Error { path: path.clone() });
+                        tx.send(WalkEvent::Finished { path });
+                    }
                 }
             }
         } else if entry.is_file {

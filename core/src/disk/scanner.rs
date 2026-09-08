@@ -20,7 +20,10 @@ pub fn scan(config: ScanConfig) -> (DirNode, ScanStats) {
     walk_parallel(&config, |event| match event {
         WalkEvent::Dir { .. } => agg.note_dir(),
         WalkEvent::Error { .. } => agg.note_error(),
-        WalkEvent::Tick | WalkEvent::CachedDir { .. } => {}
+        WalkEvent::Tick
+        | WalkEvent::Scheduled { .. }
+        | WalkEvent::Finished { .. }
+        | WalkEvent::CachedDir { .. } => {}
         WalkEvent::File {
             path,
             size,

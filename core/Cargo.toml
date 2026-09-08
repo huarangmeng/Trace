@@ -15,4 +15,5 @@ swift-bridge = "0.1"
 rusqlite = { version = "0.31", features = ["bundled"] }
 
 [build-dependencies]
+cc = "1"
 swift-bridge-build = "0.1"

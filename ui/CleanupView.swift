@@ -5,7 +5,7 @@ import SwiftUI
 
 struct CleanupSection: View {
     @ObservedObject var model: PanelModel
-    @State private var pendingConfirm: CleanSource? = nil
+    let onRequestClean: (CleanSource) -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -32,36 +32,11 @@ struct CleanupSection: View {
             } else {
                 ForEach(model.sources) { source in
                     CleanCard(source: source) {
-                        if source.requiresConfirm {
-                            pendingConfirm = source
-                        } else {
-                            model.clean(source, confirm: false)
-                        }
+                        onRequestClean(source)
                     }
                 }
             }
         }
-        // dangerous 二次确认（rules 安全底线：危险来源不可一键删）。
-        .confirmationDialog(
-            confirmTitle,
-            isPresented: Binding(
-                get: { pendingConfirm != nil },
-                set: { if !$0 { pendingConfirm = nil } }
-            ),
-            presenting: pendingConfirm
-        ) { source in
-            Button("清理 \(source.name)（\(humanBytes(source.bytes))）", role: .destructive) {
-                model.clean(source, confirm: true)
-                pendingConfirm = nil
-            }
-            Button("取消", role: .cancel) { pendingConfirm = nil }
-        } message: { source in
-            Text(source.explanation)
-        }
-    }
-
-    private var confirmTitle: String {
-        pendingConfirm.map { "确认清理「\($0.name)」？此操作有风险" } ?? ""
     }
 }
 

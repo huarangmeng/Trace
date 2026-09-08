@@ -16,6 +16,7 @@
 //! - `index`：path->size 索引 + diff（增长归因基础）。
 //! - `volume`：卷容量（statvfs：total/free）。
 
+pub mod browser_session;
 mod duplicates;
 mod explorer;
 mod index;
